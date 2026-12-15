@@ -17,6 +17,11 @@ Thumbs.db
 apitest-login.html
 demo-*.html
 server-out.log
+server-err.log
 edge-*.log
 data/uploads/img-*.png
 .snapshots/
+
+# --- verrous Office et journaux de runtime ---
+~$*
+*.log

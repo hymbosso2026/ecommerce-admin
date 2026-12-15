@@ -74,8 +74,20 @@ setInterval(backupNow, BACKUP_EVERY_MS);
 
 /* ---------------- rate limiting par IP ---------------- */
 const rateBuckets = {};
+// Derrière un reverse proxy (Nginx), on se fie à X-Forwarded-For uniquement
+// si TRUST_PROXY=1. Nginx ajoute la vraie IP du client en DERNIÈRE position,
+// ce qui empêche l'usurpation d'IP par le client.
+const TRUST_PROXY = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true';
+function clientIp(req) {
+  if (TRUST_PROXY && req.headers['x-forwarded-for']) {
+    const parts = String(req.headers['x-forwarded-for']).split(',');
+    const ip = parts[parts.length - 1].trim();
+    if (ip) return ip;
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
 function rateLimit(req, key, limit, windowMs) {
-  const ip = req.socket.remoteAddress || 'unknown';
+  const ip = clientIp(req);
   const now = Date.now();
   const bucketKey = key + '|' + ip;
   const bucket = rateBuckets[bucketKey] || (rateBuckets[bucketKey] = []);

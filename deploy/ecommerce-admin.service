@@ -1,0 +1,38 @@
+# ============================================================
+#  E-Commerce Admin — service systemd (installation bare-metal)
+#  Copier : sudo cp deploy/ecommerce-admin.service /etc/systemd/system/
+#  Activer : sudo systemctl daemon-reload
+#            sudo systemctl enable --now ecommerce-admin
+# ============================================================
+[Unit]
+Description=E-Commerce Admin (Web-Based E-Commerce Admin Management System)
+Documentation=https://github.com/hymbosso2026/ecommerce-admin
+After=network.target
+
+[Service]
+Type=simple
+# Ajustez le chemin vers le dossier contenant server.js
+WorkingDirectory=/opt/ecommerce-admin
+ExecStart=/usr/bin/node --no-warnings server.js
+Restart=always
+RestartSec=3
+
+Environment=NODE_ENV=production
+Environment=PORT=8080
+# Derrière Nginx : lire la vraie IP client depuis X-Forwarded-For
+Environment=TRUST_PROXY=1
+
+# Durcissement (l'application n'a pas besoin de privilèges)
+User=ecommerce
+Group=ecommerce
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/ecommerce-admin/data
+
+# Limites de ressources
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

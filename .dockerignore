@@ -1,0 +1,34 @@
+# --- dépôt et outils de dev ---
+.git
+.gitignore
+.github
+.vscode
+jsconfig.json
+*.code-workspace
+.project
+
+# --- dépendances ---
+node_modules
+npm-debug.log*
+
+# --- données locales / runtime (ne jamais embarquées dans l'image) ---
+data/ecommerce.db
+data/ecommerce.db-wal
+data/ecommerce.db-shm
+data/backups
+data/logs
+data/pg-migration.sql
+data/uploads/img-*.png
+
+# --- logs et fichiers temporaires ---
+*.log
+server-err.log
+server-out.log
+~$*
+.snapshots
+apitest-login.html
+demo-*.html
+
+# --- livrables non nécessaires à l'exécution ---
+screenshots
+*.pptx
