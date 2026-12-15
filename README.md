@@ -4,6 +4,20 @@ A professional web-based **e-commerce admin console** built with **Vue 3** and *
 
 > Lab project: *Design and Implementation of a Web-Based E-Commerce Admin Management System*
 
+<p align="center">
+  <img src="https://img.shields.io/badge/version-3.3.0-0e9f6e" alt="version">
+  <img src="https://img.shields.io/badge/node-%E2%89%A522.13-43853d" alt="node">
+  <img src="https://github.com/hymbosso2026/ecommerce-admin/actions/workflows/ci.yml/badge.svg" alt="CI">
+  <img src="https://img.shields.io/badge/tests-62%2F62-brightgreen" alt="tests">
+  <img src="https://img.shields.io/badge/database-SQLite-003b57" alt="sqlite">
+  <img src="https://img.shields.io/badge/runtime%20dependencies-0-lightgrey" alt="zero-deps">
+  <img src="https://img.shields.io/badge/languages-EN%20%C2%B7%20zh%20%C2%B7%20FR-blue" alt="i18n">
+</p>
+
+<p align="center">
+  <img src="screenshots/02-dashboard.png" alt="E-Commerce Admin dashboard" width="80%">
+</p>
+
 ## ✨ Highlights
 
 - **Feature 1 — Login** : cinematic glassmorphism page, Enter-key quick login, wrong-credential shake + toast, `sessionStorage` persistence across refreshes, logout in the top-right corner.
@@ -50,6 +64,18 @@ A professional web-based **e-commerce admin console** built with **Vue 3** and *
   - **Remembered login** — a 30-day client session is stored in the browser (localStorage), so returning customers don't register again; with lockout after 5 failed attempts.
   - **My orders + delivery confirmation** — the client sees their order history, and when the goods arrive, one click marks the order **delivered** (audited, e-mail receipt, visible to the administrator). The storefront is the only client-facing area; the admin console remains behind its own role-based login.
 - **Bonus** : dashboard with KPI cards, revenue trend chart and a **Business Health panel** (health score ring + out-of-stock / restock / slow-mover alerts), **3 languages (EN / 中文 / FR)**, **dark mode**, theme-aware charts, toasts, custom confirm dialogs, responsive layout, 31 realistic products (with cost & lead time) and 37 orders as seed data.
+
+## 📸 Screenshots
+
+| Login (2FA) | Admin dashboard | Business intelligence |
+|---|---|---|
+| ![login](screenshots/16-login-2fa-step.png) | ![dashboard](screenshots/02-dashboard.png) | ![bi](screenshots/03-business-intelligence.png) |
+
+| Security center | Customer storefront | Orders & invoices |
+|---|---|---|
+| ![security](screenshots/09-security-backup.png) | ![shop](screenshots/15-shop-real-images.png) | ![orders](screenshots/08-orders-invoice.png) |
+
+*More captures in the `screenshots/` folder (registration, payment receipt, delivery confirmation, CRM, VAT settings, outbox…).*
 
 ## 🚀 Run it
 
@@ -174,7 +200,15 @@ Authentication uses `Authorization: Bearer <token>`. Tokens are stored hashed, e
 
 ## 🏭 Production deployment guide (sell-ready)
 
-The same codebase runs unchanged in production — the server is zero-dependency Node.js with built-in SQLite.
+The same codebase runs unchanged in production — the server is zero-dependency Node.js with built-in SQLite. A **complete, ready-to-run deployment kit** is provided in `deploy/` (Docker, Docker Compose, Nginx, systemd, HTTPS + step-by-step guide).
+
+**Recommended — one command with Docker Compose:**
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+See **[`deploy/deploy.md`](deploy/deploy.md)** for the full guide: Docker, bare-metal systemd + Nginx, HTTPS with Certbot, backups, security checklist and troubleshooting.
 
 ### 1. Local / intranet quick start
 ```
