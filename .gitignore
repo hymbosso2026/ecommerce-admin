@@ -1,0 +1,22 @@
+# --- données locales / runtime (jamais publiées) ---
+data/ecommerce.db
+data/ecommerce.db-wal
+data/ecommerce.db-shm
+data/backups/
+data/logs/
+data/pg-migration.sql
+
+# --- dépendances et fichiers système ---
+node_modules/
+npm-debug.log*
+.DS_Store
+Thumbs.db
+*.tmp
+
+# --- fichiers temporaires de démo (générés pendant les tests) ---
+apitest-login.html
+demo-*.html
+server-out.log
+edge-*.log
+data/uploads/img-*.png
+.snapshots/

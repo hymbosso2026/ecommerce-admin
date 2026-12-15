@@ -1,0 +1,7 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "checkJs": false
+  },
+  "exclude": ["lib", "node_modules"]
+}

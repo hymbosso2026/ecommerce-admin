@@ -1,0 +1,29 @@
+{
+  "name": "ecommerce-admin",
+  "version": "3.3.0",
+  "description": "Web-Based E-Commerce Admin Management System — Vue 3 + ECharts console + Node.js REST backend (SQLite, zero runtime dependencies)",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node --no-warnings server.js",
+    "reset": "node --no-warnings server.js --reset",
+    "test": "powershell -ExecutionPolicy Bypass -File tools/api-test.ps1",
+    "check": "node --check server.js && node --check db.js && node --check totp.js && node --check js/api.js && node --check js/admin.js && node --check js/components.js && node --check js/shop.js && node --check js/login.js && node --check js/i18n.js && node --check js/ui.js && node --check js/security.js && node --check js/analytics.js && node --check js/data.js && node --check js/store.js && node --check js/crypto.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "keywords": [
+    "e-commerce",
+    "admin",
+    "vue3",
+    "echarts",
+    "sqlite",
+    "totp",
+    "2fa",
+    "crm",
+    "invoice"
+  ],
+  "author": "Nkwemi Keyim Hymbosso",
+  "license": "UNLICENSED"
+}

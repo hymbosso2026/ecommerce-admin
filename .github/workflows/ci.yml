@@ -1,0 +1,47 @@
+# CI — E-Commerce Admin
+# Déclenché à chaque push / pull request.
+# 1. Vérification de syntaxe de tous les fichiers Node.
+# 2. Démarrage du serveur sur une base fraîche (--reset).
+# 3. Suite de tests API complète (42 contrôles : rôles, 2FA TOTP,
+#    en-têtes de sécurité, sauvegardes, CRM, TVA, uploads, logs…).
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Syntax check (all files)
+        shell: pwsh
+        run: npm run check
+
+      - name: Start server (fresh seed)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath node -ArgumentList '--no-warnings','server.js','--reset' -PassThru -WindowStyle Hidden
+          "PID=$($p.Id)" | Out-File -FilePath server.pid -Encoding ascii
+          Start-Sleep -Seconds 3
+
+      - name: API test suite
+        shell: pwsh
+        run: npm test
+
+      - name: Stop server
+        shell: pwsh
+        if: always()
+        run: |
+          if (Test-Path server.pid) {
+            $raw = (Get-Content server.pid -Raw) -replace 'PID=',''
+            Stop-Process -Id ([int]$raw) -Force -ErrorAction SilentlyContinue
+          }

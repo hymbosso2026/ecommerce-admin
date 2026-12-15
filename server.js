@@ -1,0 +1,937 @@
+/* ============================================================
+   server.js — E-Commerce Admin · real backend (zero dependencies)
+   · Static file server for the Vue 3 app + customer storefront
+   · REST API backed by SQLite (db.js):
+       POST   /api/login        { username, password } -> { ok, token, user, role }
+       POST   /api/logout       (token) -> { ok }
+       GET    /api/data         (token) -> { categories, products, orders }
+       PUT    /api/data         (token, partial) -> { ok }   [admin, manager]
+       GET    /api/audit        (token) -> [ events ]
+       POST   /api/audit        (token, { event, detail }) -> { ok }
+       POST   /api/password     (token, { current, next }) -> { ok }
+       GET    /api/users        (token) -> [ users ]         [admin]
+       POST   /api/users        (token, { username, password, role }) -> { ok }  [admin]
+       PUT    /api/users        (token, { username, role?, password? }) -> { ok }[admin]
+       DELETE /api/users        (token, { username }) -> { ok }            [admin]
+       POST   /api/backup       (token) -> { ok, file }     [admin]
+       GET    /api/backup       (token) -> [ files ]        [admin]
+       GET    /api/backup/download?name=… (token)           [admin]
+       POST   /api/order        (public, rate-limited) -> { ok, order }
+       PATCH  /api/order        (token, { id, status })     [admin, manager, cashier]
+   · Security server-side : salted SHA-256, lockout 5 essais/5 min,
+     sessions 30 min (glissant), audit serveur, rate limiting par IP,
+     SQL parametre, validation des entrees, roles (admin/manager/cashier/viewer),
+     sauvegardes automatiques (14 conservees).
+   Usage : node server.js [--reset]
+   ============================================================ */
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const dbMod = require('./db');
+const totpMod = require('./totp');
+
+const ROOT = __dirname;
+const PORT = process.env.PORT || 8080;
+const RESET = process.argv.includes('--reset');
+
+const SESSION_MS = 30 * 60 * 1000;   // 30 minutes
+const LOCK_LIMIT = 5;
+const LOCK_MS = 5 * 60 * 1000;
+const PWD_MIN = 6;
+const BODY_LIMIT = 2 * 1024 * 1024;  // 2 Mo
+const BACKUP_DIR = path.join(ROOT, 'data', 'backups');
+const BACKUP_KEEP = 14;
+const BACKUP_EVERY_MS = 6 * 60 * 60 * 1000;  // 6 heures
+
+const db = dbMod.open();
+if (RESET) dbMod.reset(db);
+
+/* ---------------- sauvegardes automatiques ---------------- */
+function backupNow() {
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const name = 'backup-' + stamp + '.db';
+    fs.copyFileSync(path.join(ROOT, 'data', 'ecommerce.db'), path.join(BACKUP_DIR, name));
+    const files = fs.readdirSync(BACKUP_DIR).filter(f => f.startsWith('backup-')).sort();
+    while (files.length > BACKUP_KEEP) {
+      fs.unlinkSync(path.join(BACKUP_DIR, files.shift()));
+    }
+    console.log('[backup] ' + name + ' (' + files.length + ' conservees)');
+    return name;
+  } catch (e) {
+    console.warn('[backup] echec :', e.message);
+    return null;
+  }
+}
+backupNow();
+setInterval(backupNow, BACKUP_EVERY_MS);
+
+/* ---------------- rate limiting par IP ---------------- */
+const rateBuckets = {};
+function rateLimit(req, key, limit, windowMs) {
+  const ip = req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const bucketKey = key + '|' + ip;
+  const bucket = rateBuckets[bucketKey] || (rateBuckets[bucketKey] = []);
+  while (bucket.length && bucket[0] <= now - windowMs) bucket.shift();
+  if (bucket.length >= limit) return false;
+  bucket.push(now);
+  if (bucket.length > 200) bucket.shift();
+  return true;
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.ico': 'image/x-icon'
+};
+
+/* ---------------- HTTP helpers ---------------- */
+/* En-têtes de sécurité appliqués à TOUTES les réponses (OWASP). */
+const SEC_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'same-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+  'X-XSS-Protection': '1; mode=block',
+  'Content-Security-Policy':
+    "default-src 'self'; " +
+    "img-src 'self' data: blob:; " +
+    "style-src 'self' 'unsafe-inline'; " +
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval'; " +
+    "connect-src 'self'; " +
+    "font-src 'self' data:; " +
+    "frame-ancestors 'none'; " +
+    "base-uri 'self'; " +
+    "form-action 'self'"
+};
+
+function json(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, Object.assign({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store'
+  }, SEC_HEADERS));
+  res.end(body);
+}
+
+function readBody(req, cb) {
+  let size = 0;
+  const chunks = [];
+  req.on('data', function (chunk) {
+    size += chunk.length;
+    if (size > BODY_LIMIT) {
+      req.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('end', function () {
+    try {
+      cb(null, JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+    } catch (e) {
+      cb({ status: 400, message: 'Invalid JSON body.' }, null);
+    }
+  });
+  req.on('error', function () {
+    cb({ status: 413, message: 'Body too large.' }, null);
+  });
+}
+
+function bearerToken(req) {
+  const h = req.headers['authorization'] || '';
+  const m = h.match(/^Bearer\s+(.+)$/i);
+  return m ? m[1].trim() : null;
+}
+
+/* Renvoie la session valide (avec renouvellement glissant) ou null. */
+function auth(req) {
+  const token = bearerToken(req);
+  if (!token || token.length !== 64) return null;
+  const row = db.prepare('SELECT * FROM sessions WHERE token_hash = ?').get(dbMod.sha256(token));
+  if (!row) return null;
+  const now = Date.now();
+  if (row.expires < now) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(row.token_hash);
+    return null;
+  }
+  db.prepare('UPDATE sessions SET expires = ? WHERE token_hash = ?').run(now + SESSION_MS, row.token_hash);
+  const user = db.prepare('SELECT role FROM users WHERE username = ?').get(row.username);
+  return { username: row.username, role: user ? user.role : 'viewer' };
+}
+
+/* Renvoie true si le role a le droit, sinon 403 et false */
+function guard(res, sess, roles) {
+  if (!sess) { json(res, 401, { ok: false, reason: 'unauthorized' }); return false; }
+  if (roles.indexOf(sess.role) < 0) { json(res, 403, { ok: false, reason: 'forbidden' }); return false; }
+  return true;
+}
+
+/* ---------------- API : auth ---------------- */
+function handleLogin(req, res, body) {
+  if (!rateLimit(req, 'login', 10, 60 * 1000)) {
+    return json(res, 429, { ok: false, reason: 'rate-limit' });
+  }
+  const username = String((body && body.username) || '').trim().slice(0, 60);
+  const password = String((body && body.password) || '').slice(0, 200);
+  if (!username || !password) {
+    return json(res, 400, { ok: false, reason: 'empty' });
+  }
+  const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+  const now = Date.now();
+  if (!user) {
+    return json(res, 200, { ok: false, reason: 'bad', attemptsLeft: null, remainingMs: 0 });
+  }
+  if (user.lock_until > now) {
+    return json(res, 200, { ok: false, reason: 'locked', attemptsLeft: 0, remainingMs: user.lock_until - now });
+  }
+  if (dbMod.sha256(user.salt + password) !== user.hash) {
+    let fails = user.fails + 1;
+    let lockUntil = 0;
+    let reason = 'bad';
+    let attemptsLeft = LOCK_LIMIT - fails;
+    if (fails >= LOCK_LIMIT) {
+      lockUntil = now + LOCK_MS;
+      fails = 0;
+      reason = 'locked';
+      attemptsLeft = 0;
+      dbMod.audit(db, username, 'login.locked', 'Account locked for 5 minutes after ' + LOCK_LIMIT + ' failed attempts.');
+    } else {
+      dbMod.audit(db, username, 'login.failed', 'Failed login attempt #' + fails + ' of ' + LOCK_LIMIT + '.');
+    }
+    db.prepare('UPDATE users SET fails = ?, lock_until = ? WHERE username = ?').run(fails, lockUntil, username);
+    return json(res, 200, { ok: false, reason: reason, attemptsLeft: attemptsLeft, remainingMs: reason === 'locked' ? LOCK_MS : 0 });
+  }
+  db.prepare('UPDATE users SET fails = 0, lock_until = 0 WHERE username = ?').run(username);
+  /* Deuxième facteur (TOTP) — si activé, le mot de passe seul ne suffit plus. */
+  if (user.totp_secret && user.totp_secret.length >= 16) {
+    const code = String((body && body.code) || '').replace(/\D/g, '');
+    if (!code) {
+      return json(res, 200, { ok: false, reason: '2fa-required', twoFactor: true, username: username });
+    }
+    if (!totpMod.verify(user.totp_secret, code)) {
+      dbMod.audit(db, username, 'login.2fa_failed', 'Failed two-factor authentication code.');
+      return json(res, 200, { ok: false, reason: '2fa-bad', attemptsLeft: null, remainingMs: 0 });
+    }
+    dbMod.audit(db, username, 'login.2fa_ok', 'Two-factor authentication passed.');
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  db.prepare('INSERT INTO sessions (token_hash, username, created, expires) VALUES (?,?,?,?)')
+    .run(dbMod.sha256(token), username, now, now + SESSION_MS);
+  dbMod.audit(db, username, 'login.success', 'Successful login (' + user.role + ').');
+  console.log('[api] login OK :', username, '(' + user.role + ')');
+  return json(res, 200, { ok: true, user: username, role: user.role, token: token, sessionMs: SESSION_MS });
+}
+
+function handleLogout(req, res) {
+  const sess = auth(req);
+  if (!sess) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  const token = bearerToken(req);
+  db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(dbMod.sha256(token));
+  dbMod.audit(db, sess.username, 'logout', 'User logged out.');
+  return json(res, 200, { ok: true });
+}
+
+/* ---------------- API : authentification a deux facteurs (TOTP) ---------------- */
+function handle2faStatus(req, res) {
+  const sess = auth(req);
+  if (!sess) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  return json(res, 200, { ok: true, enabled: dbMod.getTotpSecret(db, sess.username).length >= 16 });
+}
+
+function handle2faSetup(req, res) {
+  const sess = auth(req);
+  if (!sess) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  if (dbMod.getTotpSecret(db, sess.username).length >= 16) {
+    return json(res, 200, { ok: false, reason: 'already-enabled' });
+  }
+  const secret = totpMod.generateSecret();
+  const settings = dbMod.getSettings(db);
+  const uri = totpMod.otpauthUri(secret, sess.username, settings.company || 'E-Commerce Admin');
+  dbMod.audit(db, sess.username, '2fa.setup', 'Two-factor setup started (code not yet verified).');
+  return json(res, 200, { ok: true, secret: secret, otpauth: uri, account: sess.username });
+}
+
+function handle2faEnable(req, res, body) {
+  const sess = auth(req);
+  if (!sess) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  const secret = String((body && body.secret) || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+  const code = String((body && body.code) || '').replace(/\D/g, '');
+  if (secret.length < 16 || !/^[0-9]{6}$/.test(code)) {
+    return json(res, 400, { ok: false, reason: 'bad-fields' });
+  }
+  if (!totpMod.verify(secret, code)) {
+    return json(res, 200, { ok: false, reason: 'bad-code' });
+  }
+  dbMod.setTotpSecret(db, sess.username, secret);
+  dbMod.audit(db, sess.username, '2fa.enabled', 'Two-factor authentication ENABLED (TOTP).');
+  return json(res, 200, { ok: true });
+}
+
+function handle2faDisable(req, res, body) {
+  const sess = auth(req);
+  if (!sess) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  const secret = dbMod.getTotpSecret(db, sess.username);
+  if (secret.length < 16) return json(res, 200, { ok: false, reason: 'not-enabled' });
+  const code = String((body && body.code) || '').replace(/\D/g, '');
+  if (!totpMod.verify(secret, code)) {
+    return json(res, 200, { ok: false, reason: 'bad-code' });
+  }
+  dbMod.setTotpSecret(db, sess.username, '');
+  dbMod.audit(db, sess.username, '2fa.disabled', 'Two-factor authentication DISABLED.');
+  return json(res, 200, { ok: true });
+}
+
+/* ---------------- API : donnees ---------------- */
+function handleGetData(req, res) {
+  const sess = auth(req);
+  if (!sess) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  return json(res, 200, { ok: true, data: dbMod.allData(db) });
+}
+
+function handlePutData(req, res, body) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin', 'manager'])) return;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return json(res, 400, { ok: false, reason: 'bad-body' });
+  }
+  const keys = ['categories', 'products', 'orders'];
+  let saved = 0;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(body, key)) continue;
+    const list = body[key];
+    if (!Array.isArray(list)) return json(res, 400, { ok: false, reason: 'bad-' + key });
+    if (list.length > 5000) return json(res, 400, { ok: false, reason: 'too-many-' + key });
+    dbMod.replaceData(db, key, list);
+    saved += 1;
+  }
+  if (saved === 0) return json(res, 400, { ok: false, reason: 'no-data' });
+  dbMod.audit(db, sess.username, 'data.saved', 'Data updated on the server (' + keys.filter(k => body[k] !== undefined).join(', ') + ').');
+  if (body.products && Array.isArray(body.products)) {
+    const low = body.products.filter(p => (Number(p.stock) || 0) > 0 && (Number(p.stock) || 0) <= 5);
+    for (const p of low.slice(0, 10)) {
+      dbMod.insertEmail(db, {
+        type: 'low-stock',
+        to: dbMod.getSettings(db).email,
+        subject: 'Low stock alert — ' + p.name + ' (' + p.sku + ')',
+        body: p.name + ' has only ' + p.stock + ' unit(s) left. Reorder point reached — please replenish soon.\nSKU: ' + p.sku + ' · Category: ' + p.categoryId
+      });
+    }
+  }
+  return json(res, 200, { ok: true, saved: saved });
+}
+
+/* ---------------- API : catalogue public (vitrine) ---------------- */
+function handleCatalogGet(req, res) {
+  if (!rateLimit(req, 'catalog', 60, 60 * 1000)) {
+    return json(res, 429, { ok: false, reason: 'rate-limit' });
+  }
+  const all = dbMod.allData(db);
+  return json(res, 200, { ok: true, categories: all.categories, products: all.products });
+}
+
+/* ---------------- API : commandes (vitrine) ---------------- */
+function handleOrderCreate(req, res, body) {
+  if (!rateLimit(req, 'order', 20, 60 * 1000)) {
+    return json(res, 429, { ok: false, reason: 'rate-limit' });
+  }
+  const customer = String((body && body.customer) || '').slice(0, 120).trim();
+  const phone = String((body && body.phone) || '').slice(0, 40).trim();
+  const address = String((body && body.address) || '').slice(0, 300).trim();
+  const payment = String((body && body.payment) || 'cash').slice(0, 40);
+  const items = (body && Array.isArray(body.items)) ? body.items.slice(0, 100) : [];
+  if (!customer || !phone || items.length === 0) {
+    return json(res, 400, { ok: false, reason: 'missing-fields' });
+  }
+  let amount = 0;
+  const lines = [];
+  for (const it of items) {
+    const id = String(it.id || '').slice(0, 60);
+    const name = String(it.name || '').slice(0, 200);
+    const price = Math.max(0, Number(it.price) || 0);
+    const qty = Math.min(999, Math.max(1, Math.floor(Number(it.qty) || 1)));
+    if (!id) continue;
+    amount += price * qty;
+    lines.push({ productId: id, productName: name, price: price, qty: qty });
+  }
+  if (lines.length === 0) return json(res, 400, { ok: false, reason: 'missing-fields' });
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  const ts = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) +
+    ' ' + pad(now.getHours()) + ':' + pad(now.getMinutes());
+  const id = 'DD' + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) +
+    String(Date.now()).slice(-6);
+  /* Commande toujours créée "pending" : elle passe "paid" quand la passerelle
+     confirme le paiement (POST /api/pay), comme dans un vrai commerce. */
+  const status = 'pending';
+  const order = {
+    id: id, amount: Math.round(amount * 100) / 100, time: ts, status: status,
+    customer: customer, phone: phone, address: address, payment: payment, items: lines
+  };
+  try {
+    dbMod.insertOrder(db, order);
+  } catch (e) {
+    if (e && e.code === 'OUT_OF_STOCK') {
+      dbMod.audit(db, 'customer', 'order.rejected', 'Order rejected — out of stock: ' + e.item.name + ' (available ' + e.item.available + ').');
+      return json(res, 400, { ok: false, reason: 'out-of-stock', item: e.item });
+    }
+    throw e;
+  }
+  dbMod.audit(db, 'customer', 'order.created', 'Order ' + id + ' placed (' + customer + ', ¥' + order.amount + ').');
+  dbMod.insertEmail(db, {
+    type: 'order-confirm',
+    to: phone + ' (' + customer + ')',
+    subject: 'Order ' + id + ' confirmed — thank you ' + customer + '!',
+    body: 'Dear ' + customer + ',\n\nYour order ' + id + ' (' + lines.length + ' item(s), ¥' + order.amount + ') has been received.\nPayment: ' + payment + '.\n\nThank you for shopping with us.\n— ' + dbMod.getSettings(db).company
+  });
+  console.log('[api] commande client :', id, '¥' + order.amount);
+  return json(res, 200, { ok: true, order: order });
+}
+
+/* ---------------- comptes clients (vitrine) ---------------- */
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const PHONE_RE = /^\+?[0-9][0-9 ]{5,19}$/;
+const CLIENT_SESSION_MS = 30 * 24 * 60 * 60 * 1000; /* 30 jours — compte mémorisé */
+
+function clientFromReq(req) {
+  const auth = String(req.headers.authorization || '');
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const row = dbMod.findClientSession(db, token);
+  if (!row) return null;
+  return dbMod.getAccount(db, row.account_id);
+}
+
+/* Inscription client : e-mail + téléphone uniques, mot de passe salé+hashé,
+   code de confirmation envoyé par e-mail (boîte d'envoi, prête SMTP). */
+function handleAuthRegister(req, res, body) {
+  if (!rateLimit(req, 'register', 10, 60 * 1000)) return json(res, 429, { ok: false, reason: 'rate-limit' });
+  const name = String((body && body.name) || '').trim().slice(0, 80);
+  const email = String((body && body.email) || '').trim().toLowerCase().slice(0, 120);
+  const phone = String((body && body.phone) || '').trim().slice(0, 40);
+  const address = String((body && body.address) || '').trim().slice(0, 200);
+  const password = String((body && body.password) || '');
+  if (name.length < 2) return json(res, 400, { ok: false, reason: 'bad-name' });
+  if (!EMAIL_RE.test(email)) return json(res, 400, { ok: false, reason: 'bad-email' });
+  if (!PHONE_RE.test(phone)) return json(res, 400, { ok: false, reason: 'bad-phone' });
+  if (password.length < 6) return json(res, 400, { ok: false, reason: 'bad-password' });
+  const created = dbMod.createAccount(db, { name: name, email: email, phone: phone, address: address, password: password });
+  if (!created.ok) return json(res, 409, created);
+  const row = dbMod.findAccountByEmail(db, email);
+  dbMod.audit(db, 'customer', 'account.register', 'New client account ' + email + ' (' + phone + ').');
+  dbMod.insertEmail(db, {
+    type: 'verify-email',
+    to: email + ' (' + name + ')',
+    subject: 'Confirm your account — verification code',
+    body: 'Dear ' + name + ',\n\nWelcome! Your verification code is ' + row.verify_code + '.\nEnter it in the shop to activate your account.\n\n— ' + dbMod.getSettings(db).company
+  });
+  console.log('[api] inscription client :', email);
+  return json(res, 200, { ok: true, account: created.account });
+}
+
+function handleAuthVerify(req, res, body) {
+  if (!rateLimit(req, 'verify', 10, 60 * 1000)) return json(res, 429, { ok: false, reason: 'rate-limit' });
+  const email = String((body && body.email) || '').trim().toLowerCase();
+  const code = String((body && body.code) || '').trim();
+  if (!EMAIL_RE.test(email) || !code) return json(res, 400, { ok: false, reason: 'missing-fields' });
+  const v = dbMod.verifyAccount(db, email, code);
+  if (!v.ok) return json(res, 400, v);
+  /* Connexion automatique après vérification (compte mémorisé 30 jours). */
+  const token = crypto.randomBytes(32).toString('hex');
+  dbMod.insertClientSession(db, token, v.account.id, Date.now() + CLIENT_SESSION_MS);
+  dbMod.audit(db, 'customer', 'account.verified', 'Account ' + email + ' verified by e-mail code.');
+  dbMod.insertEmail(db, {
+    type: 'welcome',
+    to: email,
+    subject: 'Welcome aboard ' + v.account.name + '!',
+    body: 'Dear ' + v.account.name + ',\n\nYour account is now active. You can log in at any time and track your orders.\n\n— ' + dbMod.getSettings(db).company
+  });
+  return json(res, 200, { ok: true, token: token, account: v.account });
+}
+
+function handleAuthLogin(req, res, body) {
+  if (!rateLimit(req, 'client-login', 10, 60 * 1000)) return json(res, 429, { ok: false, reason: 'rate-limit' });
+  const email = String((body && body.email) || '').trim().toLowerCase();
+  const password = String((body && body.password) || '');
+  if (!email || !password) return json(res, 400, { ok: false, reason: 'missing-fields' });
+  const r = dbMod.accountLogin(db, email, password);
+  if (!r.ok) return json(res, 401, r);
+  const token = crypto.randomBytes(32).toString('hex');
+  dbMod.insertClientSession(db, token, r.account.id, Date.now() + CLIENT_SESSION_MS);
+  dbMod.audit(db, 'customer', 'account.login', 'Client ' + email + ' logged in.');
+  return json(res, 200, { ok: true, token: token, account: r.account });
+}
+
+function handleAuthLogout(req, res) {
+  const auth = String(req.headers.authorization || '');
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (token) dbMod.deleteClientSession(db, token);
+  return json(res, 200, { ok: true });
+}
+
+/* Compte courant + historique de commandes du client connecté. */
+function handleAuthMe(req, res) {
+  const account = clientFromReq(req);
+  if (!account) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  return json(res, 200, { ok: true, account: account, orders: dbMod.findOrdersByPhone(db, account.phone) });
+}
+
+/* Le client confirme la réception de sa commande → statut "delivered"
+   (visible par l'administrateur, e-mail de livraison envoyé). */
+function handleAuthDeliver(req, res, body) {
+  if (!rateLimit(req, 'deliver', 10, 60 * 1000)) return json(res, 429, { ok: false, reason: 'rate-limit' });
+  const account = clientFromReq(req);
+  if (!account) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  const orderId = String((body && body.orderId) || '').trim().slice(0, 60);
+  if (!orderId) return json(res, 400, { ok: false, reason: 'missing-fields' });
+  const order = dbMod.findOrder(db, orderId);
+  if (!order) return json(res, 404, { ok: false, reason: 'not-found' });
+  if (order.phone !== account.phone) return json(res, 403, { ok: false, reason: 'forbidden' });
+  if (order.status === 'pending' || order.status === 'cancelled') {
+    return json(res, 400, { ok: false, reason: 'bad-status', status: order.status });
+  }
+  const updated = dbMod.markOrderDelivered(db, orderId);
+  dbMod.audit(db, 'customer', 'order.delivered', 'Client ' + account.email + ' confirmed delivery of ' + orderId + '.');
+  dbMod.insertEmail(db, {
+    type: 'delivery-confirm',
+    to: account.email + ' (' + account.name + ')',
+    subject: 'Delivery confirmed — ' + orderId,
+    body: 'Dear ' + account.name + ',\n\nYour order ' + orderId + ' (¥' + order.amount + ') was marked DELIVERED.\nThank you for your trust!\n\n— ' + dbMod.getSettings(db).company
+  });
+  console.log('[api] livraison confirmée :', orderId);
+  return json(res, 200, { ok: true, order: updated });
+}
+
+/* Paiement (passerelle Mobile Money / carte, prêt à brancher) :
+   en production, remplacez le corps de cette fonction par l'appel
+   réel à MTN MoMo / Orange Money / Stripe — le reste est déjà câblé. */
+function handlePayCreate(req, res, body) {
+  if (!rateLimit(req, 'pay', 10, 60 * 1000)) {
+    return json(res, 429, { ok: false, reason: 'rate-limit' });
+  }
+  const orderId = String((body && body.orderId) || '').trim().slice(0, 60);
+  const method = String((body && body.method) || 'momo').trim().slice(0, 40);
+  const phone = String((body && body.phone) || '').trim().slice(0, 40);
+  if (!orderId) return json(res, 400, { ok: false, reason: 'missing-fields' });
+  const existing = dbMod.findOrder(db, orderId);
+  if (!existing) return json(res, 404, { ok: false, reason: 'not-found' });
+  if (existing.paymentRef) {
+    /* Déjà payé : réponse idempotente (même référence). */
+    return json(res, 200, { ok: true, ref: existing.paymentRef, status: existing.status, order: existing });
+  }
+  /* Simulation de la passerelle : la référence est émise côté "réseau mobile". */
+  const ref = 'PAY-' + new Date().getFullYear() + '-' + String(Math.floor(100000 + Math.random() * 900000));
+  const order = dbMod.markOrderPaid(db, orderId, ref, method);
+  dbMod.audit(db, 'customer', 'order.paid', 'Payment ' + ref + ' received for order ' + orderId + ' via ' + method + (phone ? ' (' + phone + ')' : '') + '.');
+  dbMod.insertEmail(db, {
+    type: 'payment-receipt',
+    to: (order.phone || 'customer') + ' (' + (order.customer || '') + ')',
+    subject: 'Receipt for order ' + orderId + ' — ' + ref,
+    body: 'Dear ' + (order.customer || 'customer') + ',\n\nPayment received: ' + ref + '.\nMethod: ' + method + '.\nOrder ' + orderId + ' (¥' + order.amount + ') is now PAID.\n\nThank you.\n— ' + dbMod.getSettings(db).company
+  });
+  console.log('[api] paiement :', method, ref, orderId);
+  return json(res, 200, { ok: true, ref: ref, status: 'paid', order: order });
+}
+
+function handleOrderPatch(req, res, body) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin', 'manager', 'cashier'])) return;
+  const id = String((body && body.id) || '').slice(0, 60);
+  const status = String((body && body.status) || '').slice(0, 40);
+  const allowed = ['paid', 'pending', 'shipped', 'completed', 'cancelled'];
+  if (!id || allowed.indexOf(status) < 0) return json(res, 400, { ok: false, reason: 'bad-fields' });
+  const order = dbMod.patchOrderStatus(db, id, status);
+  if (!order) return json(res, 404, { ok: false, reason: 'not-found' });
+  dbMod.audit(db, sess.username, 'order.status', 'Order ' + id + ' → ' + status + '.');
+  if (status === 'paid' || status === 'completed') {
+    dbMod.insertEmail(db, {
+      type: 'payment-receipt',
+      to: (order.phone || 'customer') + ' (' + (order.customer || '') + ')',
+      subject: 'Receipt for order ' + id,
+      body: 'Dear ' + (order.customer || 'customer') + ',\n\nYour payment for order ' + id + ' (¥' + order.amount + ') has been received.\nStatus: ' + status + '.\n\nThank you.\n— ' + dbMod.getSettings(db).company
+    });
+  }
+  return json(res, 200, { ok: true, order: order });
+}
+
+/* ---------------- API : parametres entreprise (TVA, factures) ---------------- */
+function handleSettingsGet(req, res) {
+  const sess = auth(req);
+  if (!sess) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  return json(res, 200, { ok: true, settings: dbMod.getSettings(db) });
+}
+
+function handleSettingsPut(req, res, body) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin'])) return;
+  const s = body || {};
+  const merged = dbMod.putSettings(db, {
+    company: String(s.company || '').slice(0, 120),
+    owner: String(s.owner || '').slice(0, 120),
+    address: String(s.address || '').slice(0, 200),
+    phone: String(s.phone || '').slice(0, 60),
+    email: String(s.email || '').slice(0, 120),
+    rc: String(s.rc || '').slice(0, 60),
+    niu: String(s.niu || '').slice(0, 60),
+    vatRate: Math.min(50, Math.max(0, Number(s.vatRate) || 0)),
+    invoiceCounter: Math.max(0, Math.floor(Number(s.invoiceCounter) || 0)),
+    currency: String(s.currency || 'FCFA').slice(0, 20)
+  });
+  dbMod.audit(db, sess.username, 'settings.saved', 'Company profile updated (VAT ' + merged.vatRate + '%).');
+  return json(res, 200, { ok: true, settings: merged });
+}
+
+/* ---------------- API : clients (CRM) ---------------- */
+function handleCustomersGet(req, res) {
+  const sess = auth(req);
+  if (!sess) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  return json(res, 200, { ok: true, customers: dbMod.listCustomers(db) });
+}
+
+function handleCustomersPost(req, res, body) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin', 'manager'])) return;
+  const name = String((body && body.name) || '').trim().slice(0, 120);
+  if (!name) return json(res, 400, { ok: false, reason: 'missing-fields' });
+  const customer = {
+    name: name,
+    phone: String((body && body.phone) || '').trim().slice(0, 40),
+    email: String((body && body.email) || '').trim().slice(0, 120),
+    address: String((body && body.address) || '').trim().slice(0, 300),
+    created: Date.now()
+  };
+  const id = dbMod.upsertCustomer(db, customer);
+  dbMod.audit(db, sess.username, 'customer.created', 'Customer added: ' + name + '.');
+  return json(res, 200, { ok: true, customer: Object.assign({ id: id }, customer) });
+}
+
+function handleCustomersPut(req, res, body) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin', 'manager'])) return;
+  const id = String((body && body.id) || '').slice(0, 60);
+  const name = String((body && body.name) || '').trim().slice(0, 120);
+  if (!id || !name) return json(res, 400, { ok: false, reason: 'missing-fields' });
+  const customers = dbMod.listCustomers(db);
+  const existing = customers.find(c => c.id === id);
+  if (!existing) return json(res, 404, { ok: false, reason: 'not-found' });
+  const merged = Object.assign({}, existing, {
+    name: name,
+    phone: String((body && body.phone) || '').trim().slice(0, 40),
+    email: String((body && body.email) || '').trim().slice(0, 120),
+    address: String((body && body.address) || '').trim().slice(0, 300)
+  });
+  dbMod.upsertCustomer(db, merged);
+  dbMod.audit(db, sess.username, 'customer.updated', 'Customer updated: ' + name + '.');
+  return json(res, 200, { ok: true, customer: merged });
+}
+
+function handleCustomersDelete(req, res, body) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin', 'manager'])) return;
+  const id = String((body && body.id) || '').slice(0, 60);
+  if (!id) return json(res, 400, { ok: false, reason: 'missing-fields' });
+  dbMod.deleteCustomer(db, id);
+  dbMod.audit(db, sess.username, 'customer.deleted', 'Customer deleted: ' + id + '.');
+  return json(res, 200, { ok: true });
+}
+
+/* ---------------- API : courriels (boite d'envoi simulee) ---------------- */
+function handleEmailsGet(req, res) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin', 'manager'])) return;
+  return json(res, 200, { ok: true, emails: dbMod.listEmails(db) });
+}
+
+function handleEmailsDelete(req, res) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin', 'manager'])) return;
+  dbMod.clearEmails(db);
+  dbMod.audit(db, sess.username, 'emails.cleared', 'Email outbox cleared.');
+  return json(res, 200, { ok: true });
+}
+
+/* ---------------- API : upload d'images produits ---------------- */
+function handleUpload(req, res, body) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin', 'manager'])) return;
+  const data = String((body && body.data) || '');
+  const m = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)$/.exec(data);
+  if (!m) return json(res, 400, { ok: false, reason: 'bad-image' });
+  const buf = Buffer.from(m[2], 'base64');
+  if (buf.length < 40 || buf.length > 800 * 1024) {
+    return json(res, 400, { ok: false, reason: 'image-size' });
+  }
+  const ext = m[1] === 'jpeg' ? 'jpg' : m[1];
+  const name = 'img-' + Date.now() + '-' + Math.floor(Math.random() * 1e6) + '.' + ext;
+  const dir = path.join(ROOT, 'data', 'uploads');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, name), buf);
+  dbMod.audit(db, sess.username, 'product.image', 'Image uploaded: ' + name + ' (' + Math.round(buf.length / 1024) + ' KB).');
+  return json(res, 200, { ok: true, url: '/data/uploads/' + name });
+}
+
+/* ---------------- API : utilisateurs (admin) ---------------- */
+function handleUsersGet(req, res) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin'])) return;
+  return json(res, 200, { ok: true, users: dbMod.listUsers(db) });
+}
+
+function handleUsersPost(req, res, body) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin'])) return;
+  const username = String((body && body.username) || '').trim().slice(0, 60);
+  const password = String((body && body.password) || '').slice(0, 200);
+  const role = String((body && body.role) || 'viewer').slice(0, 20);
+  if (!username || password.length < PWD_MIN) return json(res, 400, { ok: false, reason: 'bad-fields' });
+  if (!/^[a-zA-Z0-9_.\-]{2,60}$/.test(username)) return json(res, 400, { ok: false, reason: 'bad-username' });
+  if (dbMod.ROLES.indexOf(role) < 0) return json(res, 400, { ok: false, reason: 'bad-role' });
+  const exists = db.prepare('SELECT 1 FROM users WHERE username = ?').get(username);
+  if (exists) return json(res, 200, { ok: false, reason: 'exists' });
+  dbMod.createUser(db, username, password, role);
+  dbMod.audit(db, sess.username, 'user.created', 'Account "' + username + '" created with role ' + role + '.');
+  return json(res, 200, { ok: true });
+}
+
+function handleUsersPut(req, res, body) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin'])) return;
+  const username = String((body && body.username) || '').trim().slice(0, 60);
+  const target = db.prepare('SELECT 1 FROM users WHERE username = ?').get(username);
+  if (!target) return json(res, 404, { ok: false, reason: 'not-found' });
+  const fields = {};
+  if (body.role != null) {
+    const role = String(body.role).slice(0, 20);
+    if (dbMod.ROLES.indexOf(role) < 0) return json(res, 400, { ok: false, reason: 'bad-role' });
+    if (username === sess.username && role !== 'admin') {
+      return json(res, 400, { ok: false, reason: 'cant-demote-self' });
+    }
+    fields.role = role;
+  }
+  if (body.password) {
+    if (String(body.password).length < PWD_MIN) return json(res, 400, { ok: false, reason: 'bad-password' });
+    fields.password = String(body.password).slice(0, 200);
+  }
+  if (!fields.role && !fields.password) return json(res, 400, { ok: false, reason: 'no-fields' });
+  dbMod.updateUser(db, username, fields);
+  dbMod.audit(db, sess.username, 'user.updated', 'Account "' + username + '" updated.');
+  return json(res, 200, { ok: true });
+}
+
+function handleUsersDelete(req, res, body) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin'])) return;
+  const username = String((body && body.username) || '').trim().slice(0, 60);
+  if (username === sess.username) return json(res, 400, { ok: false, reason: 'cant-delete-self' });
+  const target = db.prepare('SELECT 1 FROM users WHERE username = ?').get(username);
+  if (!target) return json(res, 404, { ok: false, reason: 'not-found' });
+  dbMod.deleteUser(db, username);
+  dbMod.audit(db, sess.username, 'user.deleted', 'Account "' + username + '" deleted.');
+  return json(res, 200, { ok: true });
+}
+
+/* ---------------- API : sauvegardes (admin) ---------------- */
+function handleBackupCreate(req, res) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin'])) return;
+  const name = backupNow();
+  if (!name) return json(res, 500, { ok: false, reason: 'backup-failed' });
+  dbMod.audit(db, sess.username, 'backup.created', 'Manual backup ' + name + '.');
+  return json(res, 200, { ok: true, file: name });
+}
+
+function handleBackupList(req, res) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin'])) return;
+  let files = [];
+  try {
+    files = fs.readdirSync(BACKUP_DIR).filter(f => f.startsWith('backup-')).sort().reverse()
+      .map(f => {
+        const st = fs.statSync(path.join(BACKUP_DIR, f));
+        return { name: f, size: st.size, created: st.mtimeMs };
+      });
+  } catch (e) { /* pas encore de dossier */ }
+  return json(res, 200, { ok: true, backups: files });
+}
+
+function handleBackupDownload(req, res) {
+  const raw = req.url.split('?')[1] || '';
+  const params = {};
+  raw.split('&').forEach(function (kv) {
+    const parts = kv.split('=');
+    if (parts.length === 2) params[parts[0]] = decodeURIComponent(parts[1]);
+  });
+  let sess = auth(req);
+  if (!sess && params.token && /^[0-9a-f]{64}$/.test(params.token)) {
+    const row = db.prepare('SELECT * FROM sessions WHERE token_hash = ?').get(dbMod.sha256(params.token));
+    if (row && row.expires >= Date.now()) {
+      const user = db.prepare('SELECT role FROM users WHERE username = ?').get(row.username);
+      sess = { username: row.username, role: user ? user.role : 'viewer' };
+    }
+  }
+  if (!guard(res, sess, ['admin'])) return;
+  const name = String(params.name || '').trim();
+  if (!/^backup-[0-9TZ\-]+\.db$/.test(name)) return json(res, 400, { ok: false, reason: 'bad-name' });
+  const file = path.join(BACKUP_DIR, name);
+  if (!file.startsWith(BACKUP_DIR) || !fs.existsSync(file)) {
+    return json(res, 404, { ok: false, reason: 'not-found' });
+  }
+  res.writeHead(200, Object.assign({
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': fs.statSync(file).size,
+    'Content-Disposition': 'attachment; filename="' + name + '"'
+  }, SEC_HEADERS));
+  fs.createReadStream(file).pipe(res);
+}
+
+/* ---------------- API : audit & mot de passe ---------------- */
+function handleAuditGet(req, res) {
+  const sess = auth(req);
+  if (!sess) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  return json(res, 200, { ok: true, logs: dbMod.auditLog(db, 200) });
+}
+
+function handleAuditPost(req, res, body) {
+  const sess = auth(req);
+  if (!sess) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  const event = String((body && body.event) || '').slice(0, 60);
+  const detail = String((body && body.detail) || '').slice(0, 400);
+  if (!event) return json(res, 400, { ok: false, reason: 'no-event' });
+  dbMod.audit(db, sess.username, event, detail);
+  return json(res, 200, { ok: true });
+}
+
+function handlePassword(req, res, body) {
+  const sess = auth(req);
+  if (!sess) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  const current = String((body && body.current) || '').slice(0, 200);
+  const next = String((body && body.next) || '').slice(0, 200);
+  const user = db.prepare('SELECT * FROM users WHERE username = ?').get(sess.username);
+  if (!user) return json(res, 401, { ok: false, reason: 'unauthorized' });
+  if (dbMod.sha256(user.salt + current) !== user.hash) {
+    return json(res, 200, { ok: false, reason: 'current' });
+  }
+  if (next.length < PWD_MIN) {
+    return json(res, 200, { ok: false, reason: 'short', min: PWD_MIN });
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  db.prepare('UPDATE users SET salt = ?, hash = ?, updated = ? WHERE username = ?')
+    .run(salt, dbMod.sha256(salt + next), Date.now(), sess.username);
+  dbMod.audit(db, sess.username, 'password.changed', 'Password updated with a new random salt (SHA-256).');
+  return json(res, 200, { ok: true });
+}
+
+/* ---------------- static files ---------------- */
+function serveStatic(req, res, urlPath) {
+  if (urlPath === '/') urlPath = '/login.html';
+  // Sensitive paths are never served: database, backups, server code, dotfiles.
+  // Only /data/uploads (product images) stays public.
+  const isUpload = /^\/data\/uploads\/[A-Za-z0-9._-]+$/.test(urlPath);
+  const blocked = /^\/data(\/|$)|^\/server\.js$|^\/db\.js$|^\/node_modules(\/|$)|(^|\/)\./;
+  if (!isUpload && blocked.test(urlPath)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('403 Forbidden');
+    return;
+  }
+  const file = path.normalize(path.join(ROOT, urlPath));
+  if (!file.startsWith(ROOT)) {
+    res.writeHead(403); res.end('Forbidden'); return;
+  }
+  fs.readFile(file, function (err, data) {
+    if (err) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('404 Not Found'); return;
+    }
+    res.writeHead(200, Object.assign({
+      'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream'
+    }, SEC_HEADERS));
+    res.end(data);
+  });
+}
+
+/* ---------------- router ---------------- */
+const ROUTES = {
+  'POST /api/login': handleLogin,
+  'POST /api/logout': handleLogout,
+  'GET /api/2fa/status': handle2faStatus,
+  'POST /api/2fa/setup': handle2faSetup,
+  'POST /api/2fa/enable': handle2faEnable,
+  'POST /api/2fa/disable': handle2faDisable,
+  'GET /api/data': handleGetData,
+  'PUT /api/data': handlePutData,
+  'GET /api/audit': handleAuditGet,
+  'POST /api/audit': handleAuditPost,
+  'POST /api/password': handlePassword,
+  'GET /api/users': handleUsersGet,
+  'POST /api/users': handleUsersPost,
+  'PUT /api/users': handleUsersPut,
+  'DELETE /api/users': handleUsersDelete,
+  'POST /api/backup': handleBackupCreate,
+  'GET /api/backup': handleBackupList,
+  'GET /api/backup/download': handleBackupDownload,
+  'GET /api/catalog': handleCatalogGet,
+  'POST /api/order': handleOrderCreate,
+  'PATCH /api/order': handleOrderPatch,
+  'POST /api/pay': handlePayCreate,
+  'POST /api/auth/register': handleAuthRegister,
+  'POST /api/auth/verify': handleAuthVerify,
+  'POST /api/auth/login': handleAuthLogin,
+  'POST /api/auth/logout': handleAuthLogout,
+  'GET /api/auth/me': handleAuthMe,
+  'POST /api/auth/confirm-delivery': handleAuthDeliver,
+  'GET /api/settings': handleSettingsGet,
+  'PUT /api/settings': handleSettingsPut,
+  'GET /api/customers': handleCustomersGet,
+  'POST /api/customers': handleCustomersPost,
+  'PUT /api/customers': handleCustomersPut,
+  'DELETE /api/customers': handleCustomersDelete,
+  'GET /api/emails': handleEmailsGet,
+  'DELETE /api/emails': handleEmailsDelete,
+  'POST /api/upload': handleUpload
+};
+
+/* ---------------- journalisation des erreurs (fichier) ---------------- */
+process.on('uncaughtException', function (e) {
+  dbMod.logFile('server', 'UNCAUGHT: ' + (e && e.stack ? e.stack : String(e)));
+  console.error('[server] uncaught exception:', e);
+});
+process.on('unhandledRejection', function (r) {
+  dbMod.logFile('server', 'UNHANDLED REJECTION: ' + String(r && (r.stack || r)));
+  console.error('[server] unhandled rejection:', r);
+});
+
+http.createServer(function (req, res) {
+  const urlPath = decodeURIComponent(req.url.split('?')[0]);
+  if (urlPath.startsWith('/api/')) {
+    const handler = ROUTES[req.method + ' ' + urlPath];
+    if (!handler) return json(res, 404, { ok: false, reason: 'not-found' });
+    if (req.method === 'GET') return handler(req, res);
+    return readBody(req, function (err, body) {
+      if (err) return json(res, err.status, { ok: false, reason: 'bad-body', message: err.message });
+      return handler(req, res, body);
+    });
+  }
+  serveStatic(req, res, urlPath);
+}).listen(PORT, function () {
+  console.log('==============================================');
+  console.log('  E-Commerce Admin — serveur actif (v3.3)');
+  console.log('  Frontend : http://localhost:' + PORT + '/login.html');
+  console.log('  Boutique  : http://localhost:' + PORT + '/shop.html');
+  console.log('  API       : http://localhost:' + PORT + '/api/...');
+  console.log('  Comptes   : admin/123456 · manager/manager123 · cashier/cashier123 · viewer/viewer123');
+  console.log('  Base      : data/ecommerce.db (SQLite) — sauvegardes auto 14j');
+  console.log('  Securite  : 2FA TOTP · CSP · limite de debit · audit fichier');
+  console.log('==============================================');
+  dbMod.logFile('server', 'START pid=' + process.pid + ' port=' + PORT + ' node=' + process.version);
+});
