@@ -210,6 +210,8 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 See **[`deploy/deploy.md`](deploy/deploy.md)** for the full guide: Docker, bare-metal systemd + Nginx, HTTPS with Certbot, backups, security checklist and troubleshooting.
 
+**Want a public link in 10 minutes (free, no credit card)?** Follow **[`deploy/heberger-render.md`](deploy/heberger-render.md)** — deploy this repo on Render (or Railway) and get a live client link `https://…/shop.html`.
+
 ### 1. Local / intranet quick start
 ```
 node --no-warnings server.js

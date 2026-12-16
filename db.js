@@ -143,6 +143,15 @@ const DEFAULT_SETTINGS = {
   currency: 'FCFA'
 };
 
+/* Images de démonstration : montées automatiquement à chaque installation
+   (les fichiers sont fournis dans data/uploads/, servis publiquement). */
+if (fs.existsSync(path.join(__dirname, 'data', 'uploads', 'headphones.png'))) {
+  PRODUCTS[0].image = 'data/uploads/headphones.png';
+}
+if (fs.existsSync(path.join(__dirname, 'data', 'uploads', 'smartwatch.png'))) {
+  PRODUCTS[1].image = 'data/uploads/smartwatch.png';
+}
+
 function buildOrders() {
   var serial = 10000;
   var inv = 1000;
