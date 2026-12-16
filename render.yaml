@@ -1,0 +1,17 @@
+# Render Blueprint — déploiement automatique de E-Commerce Admin
+# Avec ce fichier, Render configure TOUT seul (aucun champ à remplir à la main).
+# Usage : render.com -> New + -> Blueprint -> sélectionner ce dépôt -> Apply.
+services:
+  - type: web
+    name: ecommerce-admin
+    env: docker
+    dockerContext: .
+    dockerfilePath: ./deploy/Dockerfile
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /shop.html
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY
+        value: "1"
