@@ -15,17 +15,18 @@ services:
         value: production
       - key: TRUST_PROXY
         value: "1"
-      # Emails réels (optionnel) : remplir ces valeurs dans le tableau de bord
-      # Render (Settings -> Environment) pour envoyer les codes de vérification
-      # par email. Exemple Gmail : SMTP_HOST=smtp.gmail.com, SMTP_PORT=587,
+      # Emails réels (optionnel) : ces clés sont gérées à la main dans le
+      # tableau de bord Render (Settings -> Environment). `sync: false` empêche
+      # le Blueprint d'écraser les valeurs saisies à chaque synchronisation.
+      # Exemple Gmail : SMTP_HOST=smtp.gmail.com, SMTP_PORT=587,
       # SMTP_USER=votre-compte@gmail.com, SMTP_PASS="mot de passe d'application".
       - key: SMTP_HOST
-        value: ""
+        sync: false
       - key: SMTP_PORT
-        value: "587"
+        sync: false
       - key: SMTP_USER
-        value: ""
+        sync: false
       - key: SMTP_PASS
-        value: ""
+        sync: false
       - key: SMTP_FROM
-        value: ""
+        sync: false
