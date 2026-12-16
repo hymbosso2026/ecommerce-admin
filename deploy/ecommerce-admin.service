@@ -21,6 +21,13 @@ Environment=NODE_ENV=production
 Environment=PORT=8080
 # Derrière Nginx : lire la vraie IP client depuis X-Forwarded-For
 Environment=TRUST_PROXY=1
+# --- Emails réels (optionnel) : décommenter et remplir pour envoyer les
+#     codes de vérification / reçus par email (ex. Gmail : "mot de passe d'application")
+# Environment=SMTP_HOST=smtp.gmail.com
+# Environment=SMTP_PORT=587
+# Environment=SMTP_USER=moncompte@gmail.com
+# Environment=SMTP_PASS=xxxxxxxxxxxxxxxx
+# Environment=SMTP_FROM=moncompte@gmail.com
 
 # Durcissement (l'application n'a pas besoin de privilèges)
 User=ecommerce

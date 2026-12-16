@@ -45,7 +45,7 @@ A professional web-based **e-commerce admin console** built with **Vue 3** and *
   - **SKU codes** on every product (shown, searchable, exported, printed on invoices).
   - **Compliant invoices** — company profile (RC, NIU, VAT 19.25%, sequential invoice numbers `INV-2026-XXXX`), VAT breakdown (HT + TVA = TTC), printable with the company letterhead.
   - **Light CRM** — customer records with order history and total spent; every storefront order creates or updates its customer automatically.
-  - **Email outbox (SMTP-ready simulation)** — automatic e-mails for order confirmation, payment receipts and low-stock alerts, with preview and one-click clear.
+  - **Email outbox + real SMTP sending** — automatic e-mails for order confirmation, payment receipts and low-stock alerts. With `SMTP_HOST`/`SMTP_USER`/`SMTP_PASS` configured, e-mails (verification codes included) are **really sent** through any provider (Gmail, Outlook, QQ…); otherwise they stay in the admin outbox (demo mode).
   - **Bulk CSV import** — download a template, fill it, import products (auto-matches categories, validates prices and stock).
 - **Feature 15 — Production security (Lot B, NEW)** :
   - **Two-factor authentication (2FA)** — TOTP (RFC 6238, Google Authenticator / Authy / Microsoft Authenticator), enabled from the Security Center; login becomes a 2-step flow with a 6-digit code. Users table shows a 2FA badge per account.
@@ -60,7 +60,7 @@ A professional web-based **e-commerce admin console** built with **Vue 3** and *
   - **Customer receipt** — the storefront success screen shows the order number, payment reference and a printable receipt (window.print) in addition to the admin VAT invoice.
 - **Feature 17 — Customer accounts (Lot D, NEW)** :
   - **Registration with unique identity** — a customer signs up with name, e-mail, phone, address and password; e-mail and phone are **unique** (duplicates refused), passwords are salted + hashed.
-  - **E-mail verification** — a 6-digit code is sent to the customer's e-mail (outbox, SMTP-ready); the account is activated only after the code is entered.
+  - **E-mail verification** — a 6-digit code is sent to the customer's e-mail: really via SMTP when configured (Gmail/Outlook/QQ…), otherwise stored in the admin outbox (demo); the account is activated only after the code is entered.
   - **Remembered login** — a 30-day client session is stored in the browser (localStorage), so returning customers don't register again; with lockout after 5 failed attempts.
   - **My orders + delivery confirmation** — the client sees their order history, and when the goods arrive, one click marks the order **delivered** (audited, e-mail receipt, visible to the administrator). The storefront is the only client-facing area; the admin console remains behind its own role-based login.
 - **Bonus** : dashboard with KPI cards, revenue trend chart and a **Business Health panel** (health score ring + out-of-stock / restock / slow-mover alerts), **3 languages (EN / 中文 / FR)**, **dark mode**, theme-aware charts, toasts, custom confirm dialogs, responsive layout, 31 realistic products (with cost & lead time) and 37 orders as seed data.

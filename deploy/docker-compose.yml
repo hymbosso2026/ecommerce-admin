@@ -17,6 +17,16 @@ services:
       PORT: "8080"
       # Derrière Nginx, on fait confiance à X-Forwarded-For (IP réelle client)
       TRUST_PROXY: "1"
+      # --- Emails réels (optionnel) : remplir pour envoyer les codes de
+      #     vérification et les reçus par email. Exemple Gmail :
+      #     SMTP_HOST=smtp.gmail.com SMTP_PORT=587
+      #     SMTP_USER=moncompte@gmail.com SMTP_PASS="mot de passe d'application"
+      SMTP_HOST: ""
+      SMTP_PORT: "587"
+      SMTP_USER: ""
+      SMTP_PASS: ""
+      SMTP_FROM: ""
+      SMTP_FROM_NAME: ""
     volumes:
       # Volume nommé : conserve la base SQLite, les sauvegardes et les images produits
       - ecommerce-data:/app/data

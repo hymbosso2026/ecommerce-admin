@@ -202,6 +202,34 @@ sudo systemctl restart ecommerce-admin
 
 ---
 
+## 7. Emails réels (SMTP)
+
+Par défaut, les courriels (code de vérification d'inscription, reçus de paiement, alertes de stock…) restent dans la boîte d'envoi interne, visible par l'admin. Pour qu'ils arrivent **réellement** dans la boîte mail des clients :
+
+1. Créez un compte d'envoi (ex. Gmail) et générez un **« mot de passe d'application »** (Google → Sécurité → Validation en 2 étapes → Mots de passe d'application).
+2. Définissez les variables d'environnement :
+
+```bash
+export SMTP_HOST=smtp.gmail.com
+export SMTP_PORT=587
+export SMTP_USER=votre-compte@gmail.com
+export SMTP_PASS="le mot de passe d'application"
+export SMTP_FROM=votre-compte@gmail.com
+```
+
+3. Redémarrez l'application. Dans la console admin, **Paramètres** indique si l'email est « configuré ».
+
+| Fournisseur | SMTP_HOST | Port | Remarque |
+|---|---|---|---|
+| Gmail | smtp.gmail.com | 587 | mot de passe d'application |
+| Outlook | smtp.office365.com | 587 | mot de passe normal |
+| QQ Mail | smtp.qq.com | 587 | code d'autorisation |
+| 163 | smtp.163.com | 465 | `SMTP_SECURE=1` |
+
+Les échecs d'envoi sont journalisés dans `data/logs/email-*.log` (l'application continue de fonctionner).
+
+---
+
 ## 8. Dépannage
 
 | Symptôme | Cause probable | Solution |

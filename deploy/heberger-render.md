@@ -56,6 +56,20 @@ Compte de départ : `admin` / `123456`
 4. **Activez la 2FA** (Google Authenticator) : un niveau de protection de plus.
 5. HTTPS est **automatique** sur Render (certificat gratuit).
 
+## Étape 6 — Activer les emails réels (important pour les clients)
+
+Quand un client s'inscrit, le **code de vérification** doit arriver dans sa boîte mail :
+
+1. Sur Render : votre service → **Environment** → ajoutez :
+   - `SMTP_HOST` = `smtp.gmail.com` (exemple Gmail)
+   - `SMTP_PORT` = `587`
+   - `SMTP_USER` = `votre-compte@gmail.com`
+   - `SMTP_PASS` = le **mot de passe d'application** (Google → Sécurité → Validation en 2 étapes → Mots de passe d'application)
+   - `SMTP_FROM` = `votre-compte@gmail.com`
+2. Cliquez **Save Changes** (Render redéploie automatiquement).
+
+Sans cette configuration, l'application reste en mode démonstration : le code est visible dans **Admin → Emails (boîte d'envoi)**, mais le client ne reçoit rien.
+
 ## ⚠️ À savoir (gratuit)
 
 - **Mise en veille** : l'instance gratuite s'endort après ~15 minutes sans visite. La première ouverture du lien peut prendre 30 à 60 secondes (normal, c'est le réveil).

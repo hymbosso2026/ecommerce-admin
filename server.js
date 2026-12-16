@@ -33,6 +33,7 @@ const crypto = require('crypto');
 
 const dbMod = require('./db');
 const totpMod = require('./totp');
+const smtpMod = require('./smtp');
 
 const ROOT = __dirname;
 const PORT = process.env.PORT || 8080;
@@ -49,6 +50,46 @@ const BACKUP_EVERY_MS = 6 * 60 * 60 * 1000;  // 6 heures
 
 const db = dbMod.open();
 if (RESET) dbMod.reset(db);
+
+/* ---------------- emails réels (SMTP) ----------------
+   Si SMTP_HOST + SMTP_USER + SMTP_PASS sont définis, les courriels
+   (code de vérification, reçus, confirmations…) partent réellement.
+   Sinon, ils restent dans la boîte d'envoi interne (mode démonstration).
+   Exemple : SMTP_HOST=smtp.gmail.com SMTP_PORT=587 SMTP_USER=moncompte@gmail.com
+             SMTP_PASS="mot de passe d'application" node server.js           */
+const SMTP = {
+  host: process.env.SMTP_HOST || '',
+  port: Number(process.env.SMTP_PORT) || 587,
+  secure: process.env.SMTP_SECURE === '1' || process.env.SMTP_SECURE === 'true',
+  user: process.env.SMTP_USER || '',
+  pass: process.env.SMTP_PASS || '',
+  from: process.env.SMTP_FROM || process.env.SMTP_USER || '',
+  fromName: process.env.SMTP_FROM_NAME || ''
+};
+const smtpConfigured = Boolean(SMTP.host && SMTP.user && SMTP.pass);
+
+function extractEmail(s) {
+  const m = String(s || '').match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+  return m ? m[0] : '';
+}
+
+/* notify() = boîte d'envoi interne (toujours) + envoi SMTP réel (si configuré) */
+function notify(rec) {
+  const stored = dbMod.insertEmail(db, rec);
+  if (smtpConfigured && rec.to) {
+    const addr = extractEmail(rec.to);
+    if (addr) {
+      smtpMod.sendMail(SMTP, { to: addr, subject: rec.subject || '', body: rec.body || '' })
+        .then(function () {
+          dbMod.logFile('email', 'SMTP OK -> ' + addr + ' (' + (rec.type || 'info') + ')');
+        })
+        .catch(function (err) {
+          dbMod.logFile('email', 'SMTP FAIL ' + addr + ' : ' + (err && err.message ? err.message : String(err)));
+        });
+    }
+  }
+  return stored;
+}
 
 /* ---------------- sauvegardes automatiques ---------------- */
 function backupNow() {
@@ -334,7 +375,7 @@ function handlePutData(req, res, body) {
   if (body.products && Array.isArray(body.products)) {
     const low = body.products.filter(p => (Number(p.stock) || 0) > 0 && (Number(p.stock) || 0) <= 5);
     for (const p of low.slice(0, 10)) {
-      dbMod.insertEmail(db, {
+      notify({
         type: 'low-stock',
         to: dbMod.getSettings(db).email,
         subject: 'Low stock alert — ' + p.name + ' (' + p.sku + ')',
@@ -402,7 +443,7 @@ function handleOrderCreate(req, res, body) {
     throw e;
   }
   dbMod.audit(db, 'customer', 'order.created', 'Order ' + id + ' placed (' + customer + ', ¥' + order.amount + ').');
-  dbMod.insertEmail(db, {
+  notify({
     type: 'order-confirm',
     to: phone + ' (' + customer + ')',
     subject: 'Order ' + id + ' confirmed — thank you ' + customer + '!',
@@ -442,7 +483,7 @@ function handleAuthRegister(req, res, body) {
   if (!created.ok) return json(res, 409, created);
   const row = dbMod.findAccountByEmail(db, email);
   dbMod.audit(db, 'customer', 'account.register', 'New client account ' + email + ' (' + phone + ').');
-  dbMod.insertEmail(db, {
+  notify({
     type: 'verify-email',
     to: email + ' (' + name + ')',
     subject: 'Confirm your account — verification code',
@@ -463,7 +504,7 @@ function handleAuthVerify(req, res, body) {
   const token = crypto.randomBytes(32).toString('hex');
   dbMod.insertClientSession(db, token, v.account.id, Date.now() + CLIENT_SESSION_MS);
   dbMod.audit(db, 'customer', 'account.verified', 'Account ' + email + ' verified by e-mail code.');
-  dbMod.insertEmail(db, {
+  notify({
     type: 'welcome',
     to: email,
     subject: 'Welcome aboard ' + v.account.name + '!',
@@ -515,7 +556,7 @@ function handleAuthDeliver(req, res, body) {
   }
   const updated = dbMod.markOrderDelivered(db, orderId);
   dbMod.audit(db, 'customer', 'order.delivered', 'Client ' + account.email + ' confirmed delivery of ' + orderId + '.');
-  dbMod.insertEmail(db, {
+  notify({
     type: 'delivery-confirm',
     to: account.email + ' (' + account.name + ')',
     subject: 'Delivery confirmed — ' + orderId,
@@ -546,7 +587,7 @@ function handlePayCreate(req, res, body) {
   const ref = 'PAY-' + new Date().getFullYear() + '-' + String(Math.floor(100000 + Math.random() * 900000));
   const order = dbMod.markOrderPaid(db, orderId, ref, method);
   dbMod.audit(db, 'customer', 'order.paid', 'Payment ' + ref + ' received for order ' + orderId + ' via ' + method + (phone ? ' (' + phone + ')' : '') + '.');
-  dbMod.insertEmail(db, {
+  notify({
     type: 'payment-receipt',
     to: (order.phone || 'customer') + ' (' + (order.customer || '') + ')',
     subject: 'Receipt for order ' + orderId + ' — ' + ref,
@@ -567,7 +608,7 @@ function handleOrderPatch(req, res, body) {
   if (!order) return json(res, 404, { ok: false, reason: 'not-found' });
   dbMod.audit(db, sess.username, 'order.status', 'Order ' + id + ' → ' + status + '.');
   if (status === 'paid' || status === 'completed') {
-    dbMod.insertEmail(db, {
+    notify({
       type: 'payment-receipt',
       to: (order.phone || 'customer') + ' (' + (order.customer || '') + ')',
       subject: 'Receipt for order ' + id,
@@ -581,7 +622,7 @@ function handleOrderPatch(req, res, body) {
 function handleSettingsGet(req, res) {
   const sess = auth(req);
   if (!sess) return json(res, 401, { ok: false, reason: 'unauthorized' });
-  return json(res, 200, { ok: true, settings: dbMod.getSettings(db) });
+  return json(res, 200, { ok: true, settings: dbMod.getSettings(db), smtp: { configured: smtpConfigured, host: SMTP.host } });
 }
 
 function handleSettingsPut(req, res, body) {
