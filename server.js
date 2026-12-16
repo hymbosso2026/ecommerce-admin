@@ -89,18 +89,22 @@ function smtpErrMsg(err) {
 }
 
 /* Sonde la connectivité TCP vers le serveur SMTP (diagnostic) */
-function smtpProbe() {
+function tcpProbe(host, port, ms) {
   return new Promise(function (resolve) {
-    if (!SMTP.host) return resolve(null);
     var t0 = Date.now();
-    var sock = net.connect({ host: SMTP.host, port: SMTP.port });
-    sock.setTimeout(8000, function () { sock.destroy(); resolve({ tcp: 'timeout (>8s)' }); });
+    var sock;
+    try {
+      sock = net.connect({ host: host, port: port });
+    } catch (e) {
+      return resolve({ host: host, port: port, result: 'fail', error: e.message });
+    }
+    sock.setTimeout(ms || 7000, function () { sock.destroy(); resolve({ host: host, port: port, result: 'timeout' }); });
     sock.once('connect', function () {
-      var ms = Date.now() - t0;
+      var d = Date.now() - t0;
       sock.destroy();
-      resolve({ tcp: 'ok', ms: ms });
+      resolve({ host: host, port: port, result: 'ok', ms: d });
     });
-    sock.once('error', function (e) { resolve({ tcp: 'fail', error: e.message }); });
+    sock.once('error', function (e) { resolve({ host: host, port: port, result: 'fail', error: e.message }); });
   });
 }
 
@@ -708,7 +712,14 @@ async function handleEmailLog(req, res) {
   } catch (e) {
     tail = ['lecture journal impossible : ' + e.message];
   }
-  const probe = await smtpProbe();
+  const probe = await Promise.all([
+    tcpProbe('smtp.gmail.com', 587),
+    tcpProbe('smtp.gmail.com', 465),
+    tcpProbe('smtp-relay.brevo.com', 587),
+    tcpProbe('smtp-relay.brevo.com', 2525),
+    tcpProbe('smtp.sendgrid.net', 587),
+    tcpProbe('api.resend.com', 443)
+  ]);
   return json(res, 200, {
     ok: true,
     smtp: { configured: smtpConfigured, host: SMTP.host, port: SMTP.port, user: SMTP.user, from: SMTP.from },
