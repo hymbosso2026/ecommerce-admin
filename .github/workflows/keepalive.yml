@@ -1,0 +1,29 @@
+# ============================================================
+# Veille automatique (keepalive)
+# Réveille l'application Render toutes les 10 minutes pour que
+# les clients ne rencontrent jamais un démarrage lent (sommeil
+# des instances gratuites après 15 min d'inactivité).
+# Repo public => ce planning tourne gratuitement, sans limite.
+# ============================================================
+name: keepalive
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Réveiller la boutique (page clients)
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 https://ecommerce-admin-3hsr.onrender.com/shop.html)
+          echo "shop.html -> HTTP $code"
+          test "$code" = "200"
+
+      - name: Réveiller la console admin (page de connexion)
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 https://ecommerce-admin-3hsr.onrender.com/login.html)
+          echo "login.html -> HTTP $code"
+          test "$code" = "200"
