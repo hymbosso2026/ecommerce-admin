@@ -66,27 +66,46 @@ const SMTP = {
   from: process.env.SMTP_FROM || process.env.SMTP_USER || '',
   fromName: process.env.SMTP_FROM_NAME || ''
 };
+/* Règle Gmail : on ne peut envoyer qu'au nom du compte authentifié (sinon
+   rejet 550). Si SMTP_FROM ≠ SMTP_USER, on force SMTP_USER automatiquement
+   pour que l'envoi ne puisse jamais être refusé pour cette raison. */
+if (SMTP.from && SMTP.user && SMTP.from.toLowerCase() !== SMTP.user.toLowerCase()) {
+  console.warn('[smtp] SMTP_FROM (' + SMTP.from + ') differe de SMTP_USER (' + SMTP.user + ') — envoi force avec SMTP_USER (regle Gmail).');
+  SMTP.from = SMTP.user;
+}
 const smtpConfigured = Boolean(SMTP.host && SMTP.user && SMTP.pass);
+
+/* Résultat du dernier envoi SMTP (diagnostic temps réel) */
+let lastSmtp = null; // { at, ok, to, error }
 
 function extractEmail(s) {
   const m = String(s || '').match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
   return m ? m[0] : '';
 }
 
-/* notify() = boîte d'envoi interne (toujours) + envoi SMTP réel (si configuré) */
+/* notify() = boîte d'envoi interne (toujours) + envoi SMTP réel (si configuré)
+   avec UNE nouvelle tentative automatique en cas d'échec transitoire. */
+function smtpDeliver(addr, rec, attempt) {
+  smtpMod.sendMail(SMTP, { to: addr, subject: rec.subject || '', body: rec.body || '' })
+    .then(function () {
+      lastSmtp = { at: Date.now(), ok: true, to: addr, error: null };
+      dbMod.logFile('email', 'SMTP OK -> ' + addr + ' (' + (rec.type || 'info') + ')' + (attempt > 1 ? ' [apres ' + attempt + ' essais]' : ''));
+    })
+    .catch(function (err) {
+      const msg = err && err.message ? err.message : String(err);
+      dbMod.logFile('email', 'SMTP FAIL ' + addr + ' (essai ' + attempt + ') : ' + msg);
+      if (attempt < 2) {
+        setTimeout(function () { smtpDeliver(addr, rec, attempt + 1); }, 10000);
+      } else {
+        lastSmtp = { at: Date.now(), ok: false, to: addr, error: msg };
+      }
+    });
+}
 function notify(rec) {
   const stored = dbMod.insertEmail(db, rec);
   if (smtpConfigured && rec.to) {
     const addr = extractEmail(rec.to);
-    if (addr) {
-      smtpMod.sendMail(SMTP, { to: addr, subject: rec.subject || '', body: rec.body || '' })
-        .then(function () {
-          dbMod.logFile('email', 'SMTP OK -> ' + addr + ' (' + (rec.type || 'info') + ')');
-        })
-        .catch(function (err) {
-          dbMod.logFile('email', 'SMTP FAIL ' + addr + ' : ' + (err && err.message ? err.message : String(err)));
-        });
-    }
+    if (addr) smtpDeliver(addr, rec, 1);
   }
   return stored;
 }
@@ -645,6 +664,32 @@ function handleSettingsPut(req, res, body) {
   return json(res, 200, { ok: true, settings: merged });
 }
 
+/* ---------------- API : diagnostic emails (admin) ---------------- */
+/* Renvoie la fin du journal email du jour + le dernier résultat SMTP.
+   Permet de vérifier en temps réel si les courriels partent vraiment. */
+function handleEmailLog(req, res) {
+  const sess = auth(req);
+  if (!guard(res, sess, ['admin'])) return;
+  let tail = [];
+  try {
+    const d = new Date();
+    const name = 'email-' + d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') + '.log';
+    const p = path.join(ROOT, 'data', 'logs', name);
+    if (fs.existsSync(p)) {
+      const lines = fs.readFileSync(p, 'utf8').split('\n').filter(Boolean);
+      tail = lines.slice(-30);
+    }
+  } catch (e) {
+    tail = ['lecture journal impossible : ' + e.message];
+  }
+  return json(res, 200, {
+    ok: true,
+    smtp: { configured: smtpConfigured, host: SMTP.host, user: SMTP.user, from: SMTP.from },
+    lastSmtp: lastSmtp,
+    logTail: tail
+  });
+}
+
 /* ---------------- API : clients (CRM) ---------------- */
 function handleCustomersGet(req, res) {
   const sess = auth(req);
@@ -944,6 +989,7 @@ const ROUTES = {
   'GET /api/auth/me': handleAuthMe,
   'POST /api/auth/confirm-delivery': handleAuthDeliver,
   'GET /api/settings': handleSettingsGet,
+  'GET /api/email-log': handleEmailLog,
   'PUT /api/settings': handleSettingsPut,
   'GET /api/customers': handleCustomersGet,
   'POST /api/customers': handleCustomersPost,
