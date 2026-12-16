@@ -12,15 +12,19 @@ WORKDIR /app
 
 # Sources d'exécution uniquement (le .dockerignore exclut db, logs, pptx, screenshots)
 COPY package.json ./
-COPY server.js db.js totp.js ./
+COPY server.js db.js totp.js smtp.js ./
 COPY js ./js
 COPY css ./css
 COPY lib ./lib
 COPY index.html login.html shop.html ./
 
 # Répertoires de données persistants (montés en volume au runtime)
-RUN mkdir -p data/uploads data/backups data/logs \
-    && chown -R app:app /app
+RUN mkdir -p data/uploads data/backups data/logs
+
+# Images produits de démonstration (casque + montre)
+COPY data/uploads/headphones.png data/uploads/smartwatch.png ./data/uploads/
+
+RUN chown -R app:app /app
 
 USER app
 
