@@ -27,6 +27,7 @@
 'use strict';
 
 const http = require('http');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -78,6 +79,31 @@ const smtpConfigured = Boolean(SMTP.host && SMTP.user && SMTP.pass);
 /* Résultat du dernier envoi SMTP (diagnostic temps réel) */
 let lastSmtp = null; // { at, ok, to, error }
 
+/* Détaille les erreurs agrégées (ex. AggregateError de TLS) pour le diagnostic */
+function smtpErrMsg(err) {
+  if (!err) return 'inconnu';
+  if (err.name === 'AggregateError' && err.errors && err.errors.length) {
+    return 'AggregateError[' + err.errors.map(function (e) { return (e && e.message) || String(e); }).join(' ; ') + ']';
+  }
+  return err.message || String(err);
+}
+
+/* Sonde la connectivité TCP vers le serveur SMTP (diagnostic) */
+function smtpProbe() {
+  return new Promise(function (resolve) {
+    if (!SMTP.host) return resolve(null);
+    var t0 = Date.now();
+    var sock = net.connect({ host: SMTP.host, port: SMTP.port });
+    sock.setTimeout(8000, function () { sock.destroy(); resolve({ tcp: 'timeout (>8s)' }); });
+    sock.once('connect', function () {
+      var ms = Date.now() - t0;
+      sock.destroy();
+      resolve({ tcp: 'ok', ms: ms });
+    });
+    sock.once('error', function (e) { resolve({ tcp: 'fail', error: e.message }); });
+  });
+}
+
 function extractEmail(s) {
   const m = String(s || '').match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
   return m ? m[0] : '';
@@ -92,7 +118,7 @@ function smtpDeliver(addr, rec, attempt) {
       dbMod.logFile('email', 'SMTP OK -> ' + addr + ' (' + (rec.type || 'info') + ')' + (attempt > 1 ? ' [apres ' + attempt + ' essais]' : ''));
     })
     .catch(function (err) {
-      const msg = err && err.message ? err.message : String(err);
+      const msg = smtpErrMsg(err);
       dbMod.logFile('email', 'SMTP FAIL ' + addr + ' (essai ' + attempt + ') : ' + msg);
       if (attempt < 2) {
         setTimeout(function () { smtpDeliver(addr, rec, attempt + 1); }, 10000);
@@ -667,7 +693,7 @@ function handleSettingsPut(req, res, body) {
 /* ---------------- API : diagnostic emails (admin) ---------------- */
 /* Renvoie la fin du journal email du jour + le dernier résultat SMTP.
    Permet de vérifier en temps réel si les courriels partent vraiment. */
-function handleEmailLog(req, res) {
+async function handleEmailLog(req, res) {
   const sess = auth(req);
   if (!guard(res, sess, ['admin'])) return;
   let tail = [];
@@ -682,10 +708,12 @@ function handleEmailLog(req, res) {
   } catch (e) {
     tail = ['lecture journal impossible : ' + e.message];
   }
+  const probe = await smtpProbe();
   return json(res, 200, {
     ok: true,
-    smtp: { configured: smtpConfigured, host: SMTP.host, user: SMTP.user, from: SMTP.from },
+    smtp: { configured: smtpConfigured, host: SMTP.host, port: SMTP.port, user: SMTP.user, from: SMTP.from },
     lastSmtp: lastSmtp,
+    probe: probe,
     logTail: tail
   });
 }
