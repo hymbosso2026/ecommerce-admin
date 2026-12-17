@@ -88,7 +88,8 @@ const brevoConfigured = Boolean(BREVO.key);
 const EMAILJS = {
   serviceId: process.env.EMAILJS_SERVICE_ID || '',
   templateId: process.env.EMAILJS_TEMPLATE_ID || '',
-  publicKey: process.env.EMAILJS_PUBLIC_KEY || ''
+  publicKey: process.env.EMAILJS_PUBLIC_KEY || '',
+  privateKey: process.env.EMAILJS_PRIVATE_KEY || ''
 };
 const emailjsConfigured = Boolean(EMAILJS.serviceId && EMAILJS.templateId && EMAILJS.publicKey);
 
@@ -136,6 +137,7 @@ function emailjsSend(mail) {
       service_id: EMAILJS.serviceId,
       template_id: EMAILJS.templateId,
       user_id: EMAILJS.publicKey,
+      ...(EMAILJS.privateKey ? { accessToken: EMAILJS.privateKey } : {}),
       template_params: {
         to_email: mail.to,
         subject: mail.subject || '',
