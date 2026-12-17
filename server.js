@@ -84,6 +84,14 @@ const BREVO = {
 };
 const brevoConfigured = Boolean(BREVO.key);
 
+/* EmailJS (canal HTTPS, port 443 — envoie depuis Gmail, AUCUNE vérif téléphone) */
+const EMAILJS = {
+  serviceId: process.env.EMAILJS_SERVICE_ID || '',
+  templateId: process.env.EMAILJS_TEMPLATE_ID || '',
+  publicKey: process.env.EMAILJS_PUBLIC_KEY || ''
+};
+const emailjsConfigured = Boolean(EMAILJS.serviceId && EMAILJS.templateId && EMAILJS.publicKey);
+
 /* Résultat du dernier envoi (diagnostic temps réel) */
 let lastSmtp = null; // { at, ok, to, via, error }
 
@@ -121,6 +129,43 @@ function extractEmail(s) {
   return m ? m[0] : '';
 }
 
+/* Canal 0 (principal) : EmailJS (HTTPS/443, expéditeur = votre Gmail). */
+function emailjsSend(mail) {
+  return new Promise(function (resolve, reject) {
+    const payload = JSON.stringify({
+      service_id: EMAILJS.serviceId,
+      template_id: EMAILJS.templateId,
+      user_id: EMAILJS.publicKey,
+      template_params: {
+        to_email: mail.to,
+        subject: mail.subject || '',
+        message: String(mail.body || '').replace(/\r?\n/g, '<br>')
+      }
+    });
+    const req = https.request({
+      hostname: 'api.emailjs.com',
+      port: 443,
+      path: '/api/v1.0/email/send',
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload)
+      },
+      timeout: 30000
+    }, function (res) {
+      let data = '';
+      res.on('data', function (c) { data += c; });
+      res.on('end', function () {
+        if (res.statusCode >= 200 && res.statusCode < 300) resolve({ ok: true, via: 'emailjs' });
+        else reject(new Error('EmailJS ' + res.statusCode + ' : ' + data.slice(0, 400)));
+      });
+    });
+    req.on('timeout', function () { req.destroy(new Error('EmailJS timeout')); });
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
 /* Canal 1 : Brevo API (HTTPS/443). Renvoie une promesse. */
 function brevoSend(mail) {
   return new Promise(function (resolve, reject) {
@@ -156,14 +201,19 @@ function brevoSend(mail) {
 }
 
 /* notify() = boîte d'envoi interne (toujours, garantie) + envoi réel
-   multi-canal : Brevo API d'abord, puis SMTP, avec UNE nouvelle tentative. */
+   multi-canal : EmailJS d'abord, puis Brevo, puis SMTP, avec UNE tentative. */
 function smtpDeliver(addr, rec, attempt) {
   const trySmtp = function () {
     return smtpMod.sendMail(SMTP, { to: addr, subject: rec.subject || '', body: rec.body || '' })
       .then(function (r) { return { ok: true, via: 'smtp' }; });
   };
+  const tryBrevo = function () {
+    return brevoSend({ to: addr, subject: rec.subject || '', body: rec.body || '' })
+      .then(function (r) { return { ok: true, via: 'brevo-api' }; });
+  };
   const doSend = function () {
-    if (brevoConfigured) return brevoSend({ to: addr, subject: rec.subject || '', body: rec.body || '' });
+    if (emailjsConfigured) return emailjsSend({ to: addr, subject: rec.subject || '', body: rec.body || '' });
+    if (brevoConfigured) return tryBrevo();
     if (smtpConfigured) return trySmtp();
     return Promise.reject(new Error('aucun canal email configuré'));
   };
@@ -174,31 +224,14 @@ function smtpDeliver(addr, rec, attempt) {
     })
     .catch(function (err) {
       const msg = smtpErrMsg(err);
-      const next = (attempt < 2)
-        ? (brevoConfigured && smtpConfigured ? trySmtp() : null)
-        : null;
-      const finish = function () {
-        dbMod.logFile('email', 'EMAIL FAIL ' + addr + ' (essai ' + attempt + ') : ' + msg);
-        if (attempt < 2) setTimeout(function () { smtpDeliver(addr, rec, attempt + 1); }, 10000);
-        else lastSmtp = { at: Date.now(), ok: false, to: addr, via: 'all', error: msg };
-      };
-      if (next) {
-        next.then(function (r) {
-          lastSmtp = { at: Date.now(), ok: true, to: addr, via: r && r.via, error: null };
-          dbMod.logFile('email', 'EMAIL OK (' + r.via + ', secours SMTP) -> ' + addr + ' (' + (rec.type || 'info') + ')');
-        }).catch(function (e2) {
-          const m2 = smtpErrMsg(e2);
-          dbMod.logFile('email', 'EMAIL FAIL ' + addr + ' (essai ' + attempt + ', secours SMTP) : ' + m2);
-          finish();
-        });
-      } else {
-        finish();
-      }
+      dbMod.logFile('email', 'EMAIL FAIL ' + addr + ' (essai ' + attempt + ') : ' + msg);
+      if (attempt < 2) setTimeout(function () { smtpDeliver(addr, rec, attempt + 1); }, 10000);
+      else lastSmtp = { at: Date.now(), ok: false, to: addr, via: 'all', error: msg };
     });
 }
 function notify(rec) {
   const stored = dbMod.insertEmail(db, rec);
-  if ((brevoConfigured || smtpConfigured) && rec.to) {
+  if ((emailjsConfigured || brevoConfigured || smtpConfigured) && rec.to) {
     const addr = extractEmail(rec.to);
     if (addr) smtpDeliver(addr, rec, 1);
   }
@@ -789,6 +822,7 @@ async function handleEmailLog(req, res) {
     ok: true,
     smtp: { configured: smtpConfigured, host: SMTP.host, port: SMTP.port, user: SMTP.user, from: SMTP.from },
     brevo: { configured: brevoConfigured },
+    emailjs: { configured: emailjsConfigured },
     lastSmtp: lastSmtp,
     probe: probe,
     logTail: tail
