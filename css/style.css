@@ -1075,3 +1075,51 @@ input, select, textarea { font-family: inherit; color: inherit; }
   .backup-item { grid-template-columns: 1fr auto; }
   .backup-item span:nth-child(2) { display: none; }
 }
+
+/* ============================================================
+   v3.2 — Adaptation complète : petits téléphones (320–640 px)
+   Boutique, console admin, connexion : tout est utilisable
+   au doigt, sur n'importe quel appareil.
+   ============================================================ */
+@media (max-width: 640px) {
+  /* Console admin */
+  .sidebar { width: 60px; }
+  .sidebar.collapsed { width: 60px; }
+  .sidebar-nav { padding: 10px 6px; }
+  .sidebar-foot { padding: 8px 6px; }
+  .admin-content { padding: 12px 10px; }
+  .topbar { padding: 10px 12px; gap: 8px; }
+  .topbar-brand { font-size: 13px; }
+  .card-head { padding: 13px 14px 8px; flex-wrap: wrap; gap: 8px; }
+  .card-body { padding: 12px 14px 14px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .stat-grid, .kpi-4, .kpi-strip, .sec-grid, .grid-2, .cols-chart { grid-template-columns: 1fr; gap: 10px; }
+  .form-grid { grid-template-columns: 1fr; gap: 10px; }
+  .toolbar .input { width: 100%; min-width: 0; }
+  /* Tableaux : défilement horizontal au lieu de casser */
+  .table th, .table td { padding: 9px 10px; font-size: 12px; white-space: nowrap; }
+  /* Boutons tactiles (minimum 40px, plus faciles à appuyer) */
+  .btn { padding: 10px 14px; font-size: 13px; min-height: 40px; }
+  /* Fenêtres modales pleine largeur */
+  .modal { max-height: 96vh; }
+  .modal-head, .modal-body, .modal-foot { padding-left: 14px; padding-right: 14px; }
+  /* Boutique clients */
+  .shop-hero h1 { font-size: 22px; }
+  .shop-hero p { font-size: 12.5px; }
+  .shop-grid { grid-template-columns: 1fr; gap: 14px; }
+  .shop-top { flex-wrap: wrap; gap: 10px; }
+  .shop-top-right { width: 100%; justify-content: flex-end; }
+  .shop-foot { font-size: 11px; }
+  /* Connexion */
+  .login-card { padding: 28px 20px 22px; border-radius: 18px; }
+  .login-brand h1 { font-size: 18px; }
+  .otp-setup { padding: 10px; }
+  .otp-secret { font-size: 12px; }
+}
+@media (max-width: 400px) {
+  .topbar-time, .topbar-sep { display: none; }
+  .shop-hero h1 { font-size: 19px; }
+  .kpi-card { padding: 12px 14px; }
+  .kpi-card .stat-value { font-size: 17px; }
+  .login-lang { flex-wrap: wrap; }
+  .gs-input { width: 100%; }
+}
