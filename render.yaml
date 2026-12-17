@@ -30,3 +30,14 @@ services:
         sync: false
       - key: SMTP_FROM
         sync: false
+      # Canal principal recommandé : EmailJS (HTTPS/443, expéditeur = Gmail,
+      # fonctionne depuis Render car les ports SMTP y sont bloqués).
+      # Valeurs saisies à la main dans le tableau de bord Render.
+      - key: EMAILJS_SERVICE_ID
+        sync: false
+      - key: EMAILJS_TEMPLATE_ID
+        sync: false
+      - key: EMAILJS_PUBLIC_KEY
+        sync: false
+      - key: EMAILJS_PRIVATE_KEY
+        sync: false
