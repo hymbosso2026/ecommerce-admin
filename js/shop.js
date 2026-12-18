@@ -102,6 +102,7 @@
         loginForm: { email: '', password: '' },
         registerForm: { name: '', email: '', phone: '', address: '', password: '', password2: '' },
         verifyForm: { email: '', code: '' },
+        demoCode: '',
         myOrders: [],
         myOrdersOpen: false,
         myOrdersBusy: false
@@ -390,6 +391,8 @@
             self.authError = self.t('shop.wrongLogin');
           } else if (r && r.reason === 'locked') {
             self.authError = self.t('shop.locked');
+          } else if (r && r.reason === 'rate-limit') {
+            self.authError = self.t('shop.rateLimit');
           } else {
             self.authError = self.t('shop.wrongLogin');
           }
@@ -401,8 +404,20 @@
       doRegister: function () {
         var self = this;
         var f = this.registerForm;
-        if (!f.name || !f.email || !f.phone || !f.password) {
-          this.authError = this.t('shop.fillAll'); return;
+        if (!f.name || f.name.trim().length < 2) {
+          this.authError = this.t('shop.nameMin'); return;
+        }
+        if (!f.email || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(f.email).trim())) {
+          this.authError = this.t('shop.emailBad'); return;
+        }
+        if (!f.phone || !/^\+?[0-9][0-9 ]{5,19}$/.test(String(f.phone).trim())) {
+          this.authError = this.t('shop.phoneBad'); return;
+        }
+        if (!f.password) {
+          this.authError = this.t('shop.pwRequired'); return;
+        }
+        if (f.password.length < 6) {
+          this.authError = this.t('shop.pwMin'); return;
         }
         if (f.password !== f.password2) {
           this.authError = this.t('shop.pwMismatch'); return;
@@ -413,6 +428,8 @@
           self.authBusy = false;
           if (r && r.ok) {
             self.verifyForm.email = f.email;
+            self.verifyForm.code = r.demo_code || '';
+            self.demoCode = r.demo_code || '';
             self.authMode = 'verify';
             self.authError = '';
             toast(self.t('shop.verifySent'), 'success');
@@ -420,6 +437,16 @@
             self.authError = self.t('shop.emailTaken');
           } else if (r && r.reason === 'phone-taken') {
             self.authError = self.t('shop.phoneTaken');
+          } else if (r && r.reason === 'bad-password') {
+            self.authError = self.t('shop.pwMin');
+          } else if (r && r.reason === 'bad-name') {
+            self.authError = self.t('shop.nameMin');
+          } else if (r && r.reason === 'bad-email') {
+            self.authError = self.t('shop.emailBad');
+          } else if (r && r.reason === 'bad-phone') {
+            self.authError = self.t('shop.phoneBad');
+          } else if (r && r.reason === 'rate-limit') {
+            self.authError = self.t('shop.rateLimit');
           } else {
             self.authError = self.t('shop.badForm');
           }
@@ -443,10 +470,13 @@
             self.authOpen = false;
             self.verifyForm = { email: '', code: '' };
             self.registerForm = { name: '', email: '', phone: '', address: '', password: '', password2: '' };
+            self.demoCode = '';
             toast(self.t('shop.welcome') + ' — ' + r.account.name, 'success');
             self.refreshMyOrders();
           } else if (r && r.reason === 'bad-code') {
             self.authError = self.t('shop.badCode');
+          } else if (r && r.reason === 'rate-limit') {
+            self.authError = self.t('shop.rateLimit');
           } else {
             self.authError = self.t('shop.badCode');
           }
@@ -653,6 +683,7 @@
                   '<input class="input" type="password" v-model="registerForm.password">' +
                   '<label class="form-label">{{ t(\'shop.confirmPassword\') }}</label>' +
                   '<input class="input" type="password" v-model="registerForm.password2">' +
+                  '<p class="muted form-hint">{{ t(\'shop.pwHint\') }}</p>' +
                   '<p class="form-error" v-if="authError"><span v-html="icon(\'alert\', 14)"></span>{{ authError }}</p>' +
                   '<button class="btn btn-primary" type="button" :disabled="authBusy" @click="doRegister">' +
                     '<span class="btn-icon" v-html="icon(\'check\', 15)"></span>{{ authBusy ? \'…\' : t(\'shop.register\') }}</button>' +
@@ -660,6 +691,10 @@
                 '</template>' +
                 '<template v-else>' +
                   '<p class="muted verify-note"><span v-html="icon(\'mail\', 15)"></span>{{ t(\'shop.verifyHint\') }}</p>' +
+                  '<div v-if="demoCode" class="demo-code-box">' +
+                    '<span class="muted">{{ t(\'shop.demoCodeHint\') }}</span>' +
+                    '<div class="demo-code">{{ demoCode }}</div>' +
+                  '</div>' +
                   '<label class="form-label">{{ t(\'shop.email\') }}</label>' +
                   '<input class="input" type="email" v-model="verifyForm.email">' +
                   '<label class="form-label">{{ t(\'shop.verifyCode\') }}</label>' +

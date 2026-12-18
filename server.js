@@ -641,7 +641,12 @@ function handleAuthRegister(req, res, body) {
     body: 'Dear ' + name + ',\n\nWelcome! Your verification code is ' + row.verify_code + '.\nEnter it in the shop to activate your account.\n\n— ' + dbMod.getSettings(db).company
   });
   console.log('[api] inscription client :', email);
-  return json(res, 200, { ok: true, account: created.account });
+  const resp = { ok: true, account: created.account };
+  /* Démo locale (aucun canal e-mail configuré) : on renvoie le code
+     pour que la vérification reste possible sans boîte mail.
+     En production (EmailJS/Brevo/SMTP configurés), le code reste privé. */
+  if (!emailjsConfigured && !brevoConfigured && !smtpConfigured) resp.demo_code = row.verify_code;
+  return json(res, 200, resp);
 }
 
 function handleAuthVerify(req, res, body) {
