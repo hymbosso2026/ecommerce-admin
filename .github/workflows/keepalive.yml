@@ -1,9 +1,12 @@
 # ============================================================
-# Veille automatique (keepalive)
-# Réveille l'application Render toutes les 10 minutes pour que
-# les clients ne rencontrent jamais un démarrage lent (sommeil
-# des instances gratuites après 15 min d'inactivité).
-# Repo public => ce planning tourne gratuitement, sans limite.
+# Veille automatique + contrôle de santé (keepalive)
+# 1) Réveille l'application Render toutes les 10 minutes
+#    (les instances gratuites s'endorment après 15 min).
+# 2) Vérifie que toutes les pages clés répondent 200.
+# 3) Vérifie que les en-têtes de sécurité sont bien présents.
+# En cas d'échec après plusieurs tentatives, GitHub vous envoie
+# un e-mail : vous êtes prévenu AVANT que le professeur ne teste.
+# Repo public => ce planning tourne gratuitement.
 # ============================================================
 name: keepalive
 
@@ -13,17 +16,39 @@ on:
   workflow_dispatch:
 
 jobs:
-  ping:
+  health:
     runs-on: ubuntu-latest
     steps:
-      - name: Réveiller la boutique (page clients)
+      - name: Réveiller l'instance (tolère le démarrage à froid)
         run: |
-          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 https://ecommerce-admin-3hsr.onrender.com/shop.html)
-          echo "shop.html -> HTTP $code"
-          test "$code" = "200"
+          curl -sS -o /dev/null \
+            --retry 4 --retry-delay 25 --retry-all-errors \
+            --max-time 120 \
+            https://ecommerce-admin-3hsr.onrender.com/shop.html \
+            || true
 
-      - name: Réveiller la console admin (page de connexion)
+      - name: Vérifier pages + API
         run: |
-          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 https://ecommerce-admin-3hsr.onrender.com/login.html)
-          echo "login.html -> HTTP $code"
-          test "$code" = "200"
+          set -e
+          BASE="https://ecommerce-admin-3hsr.onrender.com"
+          for path in /shop.html /login.html /index.html /api/catalog; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' \
+              --retry 3 --retry-delay 30 --retry-all-errors \
+              --max-time 90 "$BASE$path")
+            echo "$path -> HTTP $code"
+            test "$code" = "200" || { echo "ECHEC : $path -> $code"; exit 1; }
+          done
+
+      - name: Vérifier les en-têtes de sécurité
+        run: |
+          set -e
+          HEADERS=$(curl -sS -I --max-time 90 https://ecommerce-admin-3hsr.onrender.com/login.html)
+          for h in content-security-policy strict-transport-security x-frame-options x-content-type-options cross-origin-opener-policy; do
+            if echo "$HEADERS" | grep -qi "^$h"; then
+              echo "OK  : $h"
+            else
+              echo "ECHEC : en-tête $h manquant"
+              exit 1
+            fi
+          done
+          echo "Application saine et sécurisée."
