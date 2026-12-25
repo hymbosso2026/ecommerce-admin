@@ -1074,6 +1074,17 @@ input, select, textarea { font-family: inherit; color: inherit; }
   padding: 2px 8px; border-radius: 99px; text-transform: uppercase; letter-spacing: .4px;
 }
 .btn-pay { font-size: 15px; padding: 12px; font-weight: 700; }
+/* ---- Pending payment (waiting for gateway confirmation) ---- */
+.pay-wait { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 8px 0; }
+.pay-spin { width: 22px; height: 22px; border: 3px solid var(--border-strong); border-top-color: var(--primary); border-radius: 50%; animation: paySp 0.8s linear infinite; }
+@keyframes paySp { to { transform: rotate(360deg); } }
+.pay-wait-title { font-weight: 800; font-size: 14px; margin: 0; }
+.pay-wait-sub { font-size: 12px; color: #69776f; margin: 0; text-align: center; }
+.ussd-chip {
+  font-family: monospace; font-weight: 800; font-size: 15px; letter-spacing: .5px;
+  background: #16241e; color: #fcd116; border-radius: 10px; padding: 9px 16px; margin-top: 4px;
+}
+.pay-failed { display: flex; gap: 6px; align-items: center; justify-content: center; color: var(--red); font-weight: 700; }
 .checkout-total { font-size: 15px; text-align: right; }
 .checkout-total b { color: var(--red); font-size: 19px; }
 .shop-success { text-align: center; padding: 34px 24px; }

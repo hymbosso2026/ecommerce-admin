@@ -273,14 +273,28 @@
             if (r && r.ok) {
               var order = r.order;
               if (payload.payment !== 'cash' && window.API && window.API.orderPay) {
-                /* Paiement via la passerelle (MoMo / Orange / carte) — simulé côté API en attente des clés. */
+                /* Paiement via la passerelle (MoMo / Orange / carte) :
+                   PENDING -> le client confirme (USSD ou page carte) -> PAID. */
                 window.API.orderPay(order.id, payload.payment, walletPhone || phone).then(function (p) {
-                  if (p && p.ok) {
+                  if (p && p.ok && p.status === 'ACCEPTED') {
                     order.status = 'paid';
-                    order.paymentRef = p.ref;
+                    order.paymentRef = p.id;
                     order.paymentMethod = payload.payment;
+                    finish(order);
+                  } else if (p && p.ok && p.status === 'PENDING') {
+                    order.status = 'paid-pending';
+                    order.paymentRef = p.id;
+                    order.paymentMethod = payload.payment;
+                    order.ussdCode = p.ussdCode;
+                    order.paymentUrl = p.paymentUrl;
+                    finish(order);
+                    self.pollPayment(order, p.id);
+                    if (p.gateway === 'sandbox' && p.paymentUrl) {
+                      try { window.open(p.paymentUrl, '_blank', 'width=460,height=660'); } catch (e) { /* bloqueur de pop-up */ }
+                    }
+                  } else {
+                    finish(order);
                   }
-                  finish(order);
                 }).catch(function () { finish(order); });
               } else {
                 finish(order);
@@ -402,8 +416,32 @@
       },
       resetShop: function () {
         this.success = null;
-        this.form = { name: '', phone: '', address: '', payment: 'momo' };
+        this.form = { name: '', phone: '', address: '', payment: 'momo', walletPhone: '', cardNo: '', cardExp: '', cardCvv: '' };
         this.formError = '';
+      },
+      /* Surveille la confirmation de la passerelle puis marque la commande PAYÉE. */
+      pollPayment: function (order, id) {
+        var self = this, tries = 0;
+        (function tick() {
+          if (tries++ > 40) return;
+          setTimeout(function () {
+            if (!self.success || self.success.id !== order.id) return;
+            fetch('/api/pay/status', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: id })
+            }).then(function (r) { return r.json(); }).then(function (d) {
+              if (d && d.ok && d.payment) {
+                if (d.payment.status === 'ACCEPTED') {
+                  self.success = Object.assign({}, self.success, { status: 'paid', paymentRef: id });
+                } else if (d.payment.status === 'REFUSED') {
+                  self.success = Object.assign({}, self.success, { status: 'payment-failed' });
+                } else {
+                  tick();
+                }
+              } else { tick(); }
+            }).catch(tick);
+          }, 2500);
+        })();
       },
       /* ================= compte client ================= */
       openAuth: function (mode) {
@@ -824,7 +862,15 @@
               '<h2>{{ t(\'shop.orderOk\') }}</h2>' +
               '<p class="mono muted">{{ t(\'shop.orderNo\') }} {{ success.id }}</p>' +
               '<p class="muted">{{ t(\'invoice.total\') }} : <b>{{ fmtMoney(success.amount) }}</b> · {{ payLabel(success.payment) }}</p>' +
-              '<p v-if="success.paymentRef" class="muted"><span class="badge badge-completed">{{ t(\'shop.paidBadge\') }}</span> {{ t(\'shop.payRef\') }} <span class="mono">{{ success.paymentRef }}</span></p>' +
+              '<div v-if="success.status === \'paid-pending\'" class="pay-wait">' +
+                '<div class="pay-spin"></div>' +
+                '<p class="pay-wait-title">{{ t(\'shop.payWaiting\') }}</p>' +
+                '<p class="pay-wait-sub">{{ t(\'shop.payWaitingSub\') }}</p>' +
+                '<div v-if="success.ussdCode" class="ussd-chip">{{ success.ussdCode }}</div>' +
+                '<a v-if="success.paymentUrl" class="btn btn-ghost btn-sm" :href="success.paymentUrl" target="_blank" rel="noopener"><span class="btn-icon" v-html="icon(\'smartphone\', 14)"></span>{{ t(\'shop.payOpenDemo\') }}</a>' +
+              '</div>' +
+              '<p v-else-if="success.status === \'payment-failed\'" class="muted pay-failed"><span v-html="icon(\'alert\', 14)"></span>{{ t(\'shop.payFailed\') }}</p>' +
+              '<p v-else-if="success.paymentRef" class="muted"><span class="badge badge-completed">{{ t(\'shop.paidBadge\') }}</span> {{ t(\'shop.payRef\') }} <span class="mono">{{ success.paymentRef }}</span></p>' +
               '<p class="muted email-note"><span v-html="icon(\'mail\', 15)"></span>{{ t(\'shop.emailSent\') }}</p>' +
               '<button class="btn btn-ghost btn-sm" type="button" @click="openReceipt"><span class="btn-icon" v-html="icon(\'print\', 14)"></span>{{ t(\'shop.receipt\') }}</button>' +
               '<button class="btn btn-primary" type="button" @click="resetShop">{{ t(\'shop.backToStore\') }}</button>' +

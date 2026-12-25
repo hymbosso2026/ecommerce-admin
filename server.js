@@ -36,6 +36,36 @@ const crypto = require('crypto');
 const dbMod = require('./db');
 const totpMod = require('./totp');
 const smtpMod = require('./smtp');
+const payMod = require('./cinetpay');
+
+/* ---------------- passerelle de paiement CinetPay ----------------
+   LIVE  : les clés CINETPAY_* sont définies -> vrai paiement.
+   SANDBOX (défaut) : aucune clé -> parcours complet simulé sans débit
+   (mêmes statuts, même webhook, idempotent), parfait pour la démo. */
+const PAY_BASE_URL = process.env.PAY_BASE_URL ||
+  'https://ecommerce-admin-3hsr.onrender.com';
+
+/* Marque la commande PAYÉE quand le paiement est confirmé (idempotent). */
+function settlePaidPayment(payId, source) {
+  const row = payMod.findPayment(db, payId);
+  if (!row) return null;
+  const order = dbMod.findOrder(db, row.order_id);
+  if (!order) return null;
+  const ref = payId;
+  if (!order.paymentRef) {
+    const updated = dbMod.markOrderPaid(db, row.order_id, ref, row.method);
+    dbMod.audit(db, 'gateway', 'payment.settled', 'Payment ' + ref + ' (' + row.method + ', ' + source + ') confirmed for order ' + row.order_id + '.');
+    notify({
+      type: 'payment-receipt',
+      to: (updated.phone || 'customer') + ' (' + (updated.customer || '') + ')',
+      subject: 'Receipt for order ' + row.order_id + ' — ' + ref,
+      body: 'Dear ' + (updated.customer || 'customer') + ',\n\nPayment received: ' + ref + '.\nMethod: ' + row.method + '.\nOrder ' + row.order_id + ' (¥' + updated.amount + ') is now PAID.\n\nThank you.\n— ' + dbMod.getSettings(db).company
+    });
+    console.log('[api] paiement confirmé :', row.method, ref, row.order_id, '(' + source + ')');
+    return updated;
+  }
+  return order;
+}
 
 const ROOT = __dirname;
 const PORT = process.env.PORT || 8080;
@@ -722,9 +752,11 @@ function handleAuthDeliver(req, res, body) {
   return json(res, 200, { ok: true, order: updated });
 }
 
-/* Paiement (passerelle Mobile Money / carte, prêt à brancher) :
-   en production, remplacez le corps de cette fonction par l'appel
-   réel à MTN MoMo / Orange Money / Stripe — le reste est déjà câblé. */
+/* Paiement — passerelle CinetPay.
+   · Sans clés CINETPAY_*  -> sandbox interne : le parcours est identique au
+     réel (USSD push, statut PENDING puis ACCEPTED, webhook), sans débit.
+   · Avec clés            -> vrai CinetPay (initialisation + webhook x-token).
+   Idempotent : un paiement confirmé ne re-marque jamais la commande deux fois. */
 function handlePayCreate(req, res, body) {
   if (!rateLimit(req, 'pay', 10, 60 * 1000)) {
     return json(res, 429, { ok: false, reason: 'rate-limit' });
@@ -733,24 +765,105 @@ function handlePayCreate(req, res, body) {
   const method = String((body && body.method) || 'momo').trim().slice(0, 40);
   const phone = String((body && body.phone) || '').trim().slice(0, 40);
   if (!orderId) return json(res, 400, { ok: false, reason: 'missing-fields' });
+  if (['momo', 'om', 'card'].indexOf(method) < 0) {
+    return json(res, 400, { ok: false, reason: 'bad-method' });
+  }
   const existing = dbMod.findOrder(db, orderId);
   if (!existing) return json(res, 404, { ok: false, reason: 'not-found' });
   if (existing.paymentRef) {
     /* Déjà payé : réponse idempotente (même référence). */
     return json(res, 200, { ok: true, ref: existing.paymentRef, status: existing.status, order: existing });
   }
-  /* Simulation de la passerelle : la référence est émise côté "réseau mobile". */
-  const ref = 'PAY-' + new Date().getFullYear() + '-' + String(Math.floor(100000 + Math.random() * 900000));
-  const order = dbMod.markOrderPaid(db, orderId, ref, method);
-  dbMod.audit(db, 'customer', 'order.paid', 'Payment ' + ref + ' received for order ' + orderId + ' via ' + method + (phone ? ' (' + phone + ')' : '') + '.');
-  notify({
-    type: 'payment-receipt',
-    to: (order.phone || 'customer') + ' (' + (order.customer || '') + ')',
-    subject: 'Receipt for order ' + orderId + ' — ' + ref,
-    body: 'Dear ' + (order.customer || 'customer') + ',\n\nPayment received: ' + ref + '.\nMethod: ' + method + '.\nOrder ' + orderId + ' (¥' + order.amount + ') is now PAID.\n\nThank you.\n— ' + dbMod.getSettings(db).company
+  const baseUrl = req.headers['x-forwarded-proto'] && req.headers['x-forwarded-host']
+    ? req.headers['x-forwarded-proto'] + '://' + req.headers['x-forwarded-host']
+    : PAY_BASE_URL;
+  const p = {
+    orderId: orderId,
+    amount: Math.round(Number(existing.amount) || 0),
+    currency: 'XAF',
+    method: method,
+    phone: phone,
+    customerName: existing.customer || '',
+    description: 'Commande ' + orderId,
+    baseUrl: baseUrl
+  };
+  if (!payMod.LIVE) {
+    /* ---- SANDBOX : même contrat que CinetPay, zéro débit ---- */
+    const init = payMod.sandboxInit(db, p);
+    const id = init.data.payment_token;
+    payMod.sandboxAutoConfirm(db, id, 9000, function (pid) {
+      settlePaidPayment(pid, 'sandbox-webhook');
+    });
+    return json(res, 200, {
+      ok: true, gateway: 'sandbox', id: id, status: 'PENDING',
+      ussdCode: init.data.ussd_code,
+      paymentUrl: baseUrl + '/pay-demo/' + id
+    });
+  }
+  /* ---- LIVE : vraie initialisation CinetPay ---- */
+  payMod.liveInit(p).then(function (r) {
+    if (r.status === 201 && r.data && r.data.code === '201') {
+      const tx = r.data.data;
+      payMod.insertPayment(db, {
+        id: tx.transaction_id, orderId: orderId, amount: p.amount,
+        currency: p.currency, method: method, phone: phone, status: 'PENDING',
+        gateway: 'cinetpay', paymentUrl: tx.payment_url, raw: tx
+      });
+      return json(res, 200, {
+        ok: true, gateway: 'cinetpay', id: tx.transaction_id, status: 'PENDING',
+        paymentUrl: tx.payment_url
+      });
+    }
+    console.error('[pay] CinetPay init échec :', r.status, JSON.stringify(r.data));
+    return json(res, 502, { ok: false, reason: 'gateway-error', detail: r.data });
+  }).catch(function (e) {
+    console.error('[pay] CinetPay init erreur :', e.message);
+    return json(res, 502, { ok: false, reason: 'gateway-unreachable' });
   });
-  console.log('[api] paiement :', method, ref, orderId);
-  return json(res, 200, { ok: true, ref: ref, status: 'paid', order: order });
+}
+
+function handlePayStatus(req, res, body) {
+  const id = String((body && body.id) || '').trim().slice(0, 80);
+  if (!id) return json(res, 400, { ok: false, reason: 'missing-fields' });
+  const row = payMod.findPayment(db, id);
+  if (!row) return json(res, 404, { ok: false, reason: 'not-found' });
+  if (row.gateway === 'sandbox') {
+    return json(res, 200, { ok: true, payment: payMod.publicView(row) });
+  }
+  /* LIVE : interroge CinetPay puis synchronise. */
+  payMod.liveCheckStatus(id).then(function (r) {
+    if (r.status === 200 && r.data && r.data.code === '00' && r.data.data) {
+      const st = String(r.data.data.status || '').toUpperCase();
+      const mapped = st === 'ACCEPTED' ? 'ACCEPTED' : (st === 'REFUSED' || st === 'CANCELLED' ? 'REFUSED' : 'PENDING');
+      payMod.updatePayment(db, id, { status: mapped, raw: r.data.data });
+      if (mapped === 'ACCEPTED') settlePaidPayment(id, 'live-poll');
+      const fresh = payMod.findPayment(db, id);
+      return json(res, 200, { ok: true, payment: payMod.publicView(fresh) });
+    }
+    return json(res, 502, { ok: false, reason: 'gateway-error' });
+  }).catch(function (e) {
+    console.error('[pay] CinetPay statut erreur :', e.message);
+    return json(res, 502, { ok: false, reason: 'gateway-unreachable' });
+  });
+}
+
+/* Webhook CinetPay : la passerelle notifie ici le changement de statut.
+   Sécurité : vérification de la signature x-token (HMAC-SHA256 du secret). */
+function handlePayWebhook(req, res, body) {
+  if (!payMod.LIVE) return json(res, 403, { ok: false, reason: 'live-disabled' });
+  if (!payMod.verifyWebhookSignature(body)) {
+    dbMod.audit(db, 'gateway', 'payment.webhook.rejected', 'Webhook CinetPay rejeté — signature x-token invalide.');
+    return json(res, 403, { ok: false, reason: 'bad-signature' });
+  }
+  const id = String(body.transaction_id || '').trim().slice(0, 80);
+  const st = String(body.status || '').toUpperCase();
+  if (!id) return json(res, 400, { ok: false, reason: 'missing-fields' });
+  const row = payMod.findPayment(db, id);
+  if (!row) return json(res, 404, { ok: false, reason: 'not-found' });
+  const mapped = st === 'ACCEPTED' ? 'ACCEPTED' : (st === 'REFUSED' || st === 'CANCELLED' ? 'REFUSED' : 'PENDING');
+  payMod.updatePayment(db, id, { status: mapped, raw: body });
+  if (mapped === 'ACCEPTED') settlePaidPayment(id, 'live-webhook');
+  return json(res, 200, { ok: true });
 }
 
 function handleOrderPatch(req, res, body) {
@@ -1078,6 +1191,69 @@ function handlePassword(req, res, body) {
   return json(res, 200, { ok: true });
 }
 
+/* Page de démo /pay-demo/:id — simule le push USSD MTN/Orange
+   puis confirme automatiquement le paiement (sandbox uniquement). */
+function servePayDemo(req, res, id) {
+  if (payMod.LIVE) { res.writeHead(404); res.end('404'); return; }
+  const row = payMod.findPayment(db, id);
+  if (!row) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('404 Not Found'); return; }
+  const brand = row.method === 'om'
+    ? { name: 'Orange Money', color: '#ff7900', code: '#144#1*1*' + row.phone + '*' + row.amount + '#' }
+    : { name: 'MTN Mobile Money', color: '#ffcb05', code: '#126#12*10*' + row.phone + '*' + row.amount + '#' };
+  const html = `<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${brand.name} — Démonstration</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: system-ui, Arial, sans-serif; background: #0f1a15; color: #eaf2ee;
+       min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+.card { background: #16241e; border: 1px solid #2b4438; border-radius: 18px; padding: 32px 28px;
+        width: min(420px, 100%); text-align: center; box-shadow: 0 20px 60px rgba(0,0,0,.5); }
+.badge { display: inline-block; background: ${brand.color}; color: ${brand.color === '#ffcb05' ? '#14161a' : '#fff'};
+         font-weight: 800; padding: 8px 18px; border-radius: 99px; font-size: 14px; margin-bottom: 18px; }
+h1 { font-size: 20px; margin-bottom: 6px; }
+.sub { color: #9db8ab; font-size: 13px; margin-bottom: 24px; }
+.phone { background: #0c1512; border: 1px solid #2b4438; border-radius: 14px; padding: 18px;
+         font-family: monospace; font-size: 15px; line-height: 2; text-align: left; }
+.phone .dim { color: #5f7a6c; } .phone b { color: #fcd116; }
+.ussd { font-size: 19px; font-weight: 800; color: #fcd116; margin: 8px 0; }
+.status { display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 14px; margin-top: 22px; }
+.spin { width: 18px; height: 18px; border: 3px solid #2b4438; border-top-color: #fcd116;
+        border-radius: 50%; animation: sp 0.8s linear infinite; }
+@keyframes sp { to { transform: rotate(360deg); } }
+.ok { color: #4ade80; font-weight: 800; font-size: 17px; }
+.amount { font-size: 30px; font-weight: 900; color: #fcd116; }
+footer { margin-top: 24px; font-size: 11px; color: #5f7a6c; }
+</style></head><body>
+<div class="card">
+  <div class="badge">${brand.name} · MODE DÉMO</div>
+  <h1>Demande de validation envoyée</h1>
+  <div class="sub">Transaction ${row.id} · ${row.order_id}</div>
+  <div class="amount">${row.amount.toLocaleString('fr-FR')} ${row.currency}</div>
+  <div class="phone">
+    <div class="dim">Composez pour confirmer :</div>
+    <div class="ussd">${brand.code}</div>
+    <div class="dim">puis validez avec votre code secret ${brand.name}.</div>
+  </div>
+  <div class="status" id="st"><span class="spin"></span> En attente de confirmation…</div>
+  <footer>Aucun débit réel — cette page reproduit le parcours exact de la passerelle CinetPay.<br>
+  Le statut se met à jour automatiquement.</footer>
+</div>
+<script>
+setInterval(function () {
+  fetch('/api/pay/status', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: '${row.id}' }) }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d && d.ok && d.payment && d.payment.status === 'ACCEPTED') {
+      document.getElementById('st').innerHTML = '<span class="ok">✓ Paiement confirmé — merci !</span>';
+      setTimeout(function () { window.close(); }, 4000);
+    }
+  }).catch(function () {});
+}, 2000);
+</script></body></html>`;
+  res.writeHead(200, Object.assign({ 'Content-Type': 'text/html; charset=utf-8' }, SEC_HEADERS));
+  res.end(html);
+}
+
 /* ---------------- static files ---------------- */
 function serveStatic(req, res, urlPath) {
   if (urlPath === '/') urlPath = '/login.html';
@@ -1130,6 +1306,8 @@ const ROUTES = {
   'POST /api/order': handleOrderCreate,
   'PATCH /api/order': handleOrderPatch,
   'POST /api/pay': handlePayCreate,
+  'POST /api/pay/status': handlePayStatus,
+  'POST /api/pay/webhook': handlePayWebhook,
   'POST /api/auth/register': handleAuthRegister,
   'POST /api/auth/verify': handleAuthVerify,
   'POST /api/auth/login': handleAuthLogin,
@@ -1160,6 +1338,9 @@ process.on('unhandledRejection', function (r) {
 
 http.createServer(function (req, res) {
   const urlPath = decodeURIComponent(req.url.split('?')[0]);
+  if (urlPath.startsWith('/pay-demo/')) {
+    return servePayDemo(req, res, urlPath.slice('/pay-demo/'.length));
+  }
   if (urlPath.startsWith('/api/')) {
     const handler = ROUTES[req.method + ' ' + urlPath];
     if (!handler) return json(res, 404, { ok: false, reason: 'not-found' });
