@@ -15,12 +15,16 @@ const crypto = require('crypto');
 const LIVE = !!(
   process.env.CINETPAY_APIKEY && process.env.CINETPAY_SITEID
 );
+const PROD = process.env.CINETPAY_PRODUCTION === '1' || process.env.CINETPAY_PRODUCTION === 'true';
 const CONF = {
   apikey: process.env.CINETPAY_APIKEY || '',
   siteId: process.env.CINETPAY_SITEID || '',
   secretKey: process.env.CINETPAY_SECRET_KEY || '',
   notifyUrl: process.env.CINETPAY_NOTIFY_URL || '',
-  apiBase: 'https://api-checkout.cinetpay.com/v2'
+  /* v2 : sandbox par défaut, production avec CINETPAY_PRODUCTION=1.
+     (ou surcharge explicite via CINETPAY_BASE_URL) */
+  apiBase: process.env.CINETPAY_BASE_URL ||
+    (PROD ? 'https://checkout.cinetpay.com/v2' : 'https://api-checkout.cinetpay.com/v2')
 };
 
 /* ---------- helpers génériques ---------- */
