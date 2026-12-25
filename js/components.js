@@ -78,7 +78,7 @@
       invoiceNo = 'INV-' + d.getFullYear() + '-' + String(counter).padStart(4, '0');
       if (onAssign) onAssign(invoiceNo, counter + 1);
     }
-    var paymentLabel = { momo: t('shop.payMoMo'), card: t('shop.payCard'), cash: t('shop.payCash') }[order.payment] || (order.payment || '—');
+    var paymentLabel = { momo: t('shop.payMoMo'), om: t('shop.payOm'), card: t('shop.payCard'), cash: t('shop.payCash') }[order.payment] || (order.payment || '—');
     var esc = window.UI.escapeHtml;
     var lines = (order.items || []).map(function (l) {
       return '<tr><td>' + esc(l.productName) + '</td><td style="text-align:center">' + l.qty + '</td>' +

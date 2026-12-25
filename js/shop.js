@@ -88,7 +88,7 @@
         cartOpen: false,
         checkout: false,
         checkoutBusy: false,
-        form: { name: '', phone: '', address: '', payment: 'momo' },
+        form: { name: '', phone: '', address: '', payment: 'momo', walletPhone: '', cardNo: '', cardExp: '', cardCvv: '' },
         formError: '',
         success: null,
         toasts: toasts,
@@ -189,19 +189,70 @@
         this.checkout = true;
       },
       payLabel: function (k) {
-        return k === 'momo' ? this.t('shop.payMoMo') : k === 'card' ? this.t('shop.payCard') : this.t('shop.payCash');
+        return k === 'momo' ? this.t('shop.payMoMo') : k === 'om' ? this.t('shop.payOm') : k === 'card' ? this.t('shop.payCard') : this.t('shop.payCash');
+      },
+      setPayment: function (k) {
+        this.form.payment = k;
+        if ((k === 'momo' || k === 'om') && !this.form.walletPhone && this.form.phone) this.form.walletPhone = this.form.phone;
+      },
+      fmtCardInput: function () {
+        var d = String(this.form.cardNo || '').replace(/\D/g, '').slice(0, 16);
+        this.form.cardNo = d.replace(/(\d{4})(?=\d)/g, '$1 ');
+      },
+      fmtExpInput: function () {
+        var d = String(this.form.cardExp || '').replace(/\D/g, '').slice(0, 4);
+        if (d.length > 2) d = d.slice(0, 2) + '/' + d.slice(2);
+        this.form.cardExp = d;
+      },
+      luhnOk: function (s) {
+        var d = String(s || '').replace(/\D/g, '');
+        if (d.length !== 16) return false;
+        var sum = 0, alt = false;
+        for (var i = d.length - 1; i >= 0; i--) {
+          var n = parseInt(d.charAt(i), 10);
+          if (alt) { n *= 2; if (n > 9) n -= 9; }
+          sum += n; alt = !alt;
+        }
+        return sum % 10 === 0;
+      },
+      expOk: function () {
+        var m = /^(\d{2})\/(\d{2})$/.exec(String(this.form.cardExp || '').trim());
+        if (!m) return false;
+        var mm = parseInt(m[1], 10), yy = parseInt(m[2], 10);
+        if (mm < 1 || mm > 12) return false;
+        var now = new Date(), thisYear = now.getFullYear() % 100, thisMonth = now.getMonth() + 1;
+        return yy > thisYear || (yy === thisYear && mm >= thisMonth);
+      },
+      cleanPhone: function (raw) {
+        var p = String(raw || '').replace(/[\s\-().]/g, '');
+        p = p.replace(/^\+?237/, '').replace(/^0/, '');
+        return /^6\d{8}$/.test(p) ? p : '';
       },
       placeOrder: function () {
         var name = String(this.form.name || '').trim();
         var phone = String(this.form.phone || '').trim();
+        var pay = this.form.payment;
+        var walletPhone = '', cardLast4 = '';
         if (!name || !phone) { this.formError = this.t('shop.fillAll'); return; }
+        if (pay === 'momo' || pay === 'om') {
+          walletPhone = this.cleanPhone(this.form.walletPhone || this.form.phone);
+          if (!walletPhone) { this.formError = this.t('shop.phoneInvalid'); return; }
+        } else if (pay === 'card') {
+          var digits = String(this.form.cardNo || '').replace(/\D/g, '');
+          if (!this.luhnOk(digits)) { this.formError = this.t('shop.cardInvalid'); return; }
+          if (!this.expOk()) { this.formError = this.t('shop.cardExpired'); return; }
+          if (!/^\d{3}$/.test(String(this.form.cardCvv || ''))) { this.formError = this.t('shop.cvvInvalid'); return; }
+          cardLast4 = digits.slice(-4);
+        }
         this.checkoutBusy = true;
         var self = this;
         var payload = {
           customer: name,
           phone: phone,
           address: String(this.form.address || '').trim(),
-          payment: this.form.payment,
+          payment: pay,
+          walletPhone: walletPhone || undefined,
+          cardLast4: cardLast4 || undefined,
           items: this.cart.map(function (l) { return { id: l.id, name: l.name, price: l.price, qty: l.qty }; })
         };
         var finish = function (order) {
@@ -222,8 +273,8 @@
             if (r && r.ok) {
               var order = r.order;
               if (payload.payment !== 'cash' && window.API && window.API.orderPay) {
-                /* Paiement via la passerelle (MoMo / carte) — simulé côté API. */
-                window.API.orderPay(order.id, payload.payment, phone).then(function (p) {
+                /* Paiement via la passerelle (MoMo / Orange / carte) — simulé côté API en attente des clés. */
+                window.API.orderPay(order.id, payload.payment, walletPhone || phone).then(function (p) {
                   if (p && p.ok) {
                     order.status = 'paid';
                     order.paymentRef = p.ref;
@@ -641,15 +692,54 @@
                 '<label class="form-label">{{ t(\'shop.address\') }}</label>' +
                 '<input class="input" v-model="form.address">' +
                 '<label class="form-label">{{ t(\'shop.pay\') }}</label>' +
-                '<div class="pay-options">' +
-                  '<label class="pay-opt" :class="{ active: form.payment === \'momo\' }"><input type="radio" value="momo" v-model="form.payment">{{ t(\'shop.payMoMo\') }}</label>' +
-                  '<label class="pay-opt" :class="{ active: form.payment === \'card\' }"><input type="radio" value="card" v-model="form.payment">{{ t(\'shop.payCard\') }}</label>' +
-                  '<label class="pay-opt" :class="{ active: form.payment === \'cash\' }"><input type="radio" value="cash" v-model="form.payment">{{ t(\'shop.payCash\') }}</label>' +
+                '<div class="pay-grid">' +
+                  '<label class="pay-brand pay-mtn" :class="{ active: form.payment === \'momo\' }" @click="setPayment(\'momo\')">' +
+                    '<input type="radio" value="momo" v-model="form.payment">' +
+                    '<span class="pay-logo">M</span>' +
+                    '<span class="pay-txt"><b>{{ t(\'shop.payMoMo\') }}</b><i>MoMo · MTN</i></span>' +
+                    '<span class="pay-check" v-html="icon(\'check\', 12)"></span>' +
+                  '</label>' +
+                  '<label class="pay-brand pay-orange" :class="{ active: form.payment === \'om\' }" @click="setPayment(\'om\')">' +
+                    '<input type="radio" value="om" v-model="form.payment">' +
+                    '<span class="pay-logo">O</span>' +
+                    '<span class="pay-txt"><b>{{ t(\'shop.payOm\') }}</b><i>Orange</i></span>' +
+                    '<span class="pay-check" v-html="icon(\'check\', 12)"></span>' +
+                  '</label>' +
+                  '<label class="pay-brand pay-card" :class="{ active: form.payment === \'card\' }" @click="setPayment(\'card\')">' +
+                    '<input type="radio" value="card" v-model="form.payment">' +
+                    '<span class="pay-logo" v-html="icon(\'card\', 17)"></span>' +
+                    '<span class="pay-txt"><b>{{ t(\'shop.payCard\') }}</b><i>Visa · Mastercard</i></span>' +
+                    '<span class="pay-check" v-html="icon(\'check\', 12)"></span>' +
+                  '</label>' +
+                  '<label class="pay-brand pay-cash" :class="{ active: form.payment === \'cash\' }" @click="setPayment(\'cash\')">' +
+                    '<input type="radio" value="cash" v-model="form.payment">' +
+                    '<span class="pay-logo" v-html="icon(\'wallet\', 17)"></span>' +
+                    '<span class="pay-txt"><b>{{ t(\'shop.payCash\') }}</b><i>{{ t(\'shop.cashShort\') }}</i></span>' +
+                    '<span class="pay-check" v-html="icon(\'check\', 12)"></span>' +
+                  '</label>' +
                 '</div>' +
+                '<div v-if="form.payment === \'momo\' || form.payment === \'om\'" class="pay-details">' +
+                  '<label class="form-label">{{ t(\'shop.walletPhone\') }}</label>' +
+                  '<div class="phone-row"><span class="phone-prefix">+237</span><input class="input" inputmode="numeric" placeholder="6XX XX XX XX" v-model="form.walletPhone"></div>' +
+                  '<p class="pay-hint"><span v-html="icon(\'smartphone\', 13)"></span>{{ t(\'shop.ussdHint\') }}</p>' +
+                '</div>' +
+                '<div v-if="form.payment === \'card\'" class="pay-details">' +
+                  '<label class="form-label">{{ t(\'shop.cardNo\') }}</label>' +
+                  '<div class="card-input"><span class="card-prefix" v-html="icon(\'card\', 15)"></span><input class="input" inputmode="numeric" placeholder="1234 5678 9012 3456" maxlength="19" v-model="form.cardNo" @input="fmtCardInput"></div>' +
+                  '<div class="card-row">' +
+                    '<div><label class="form-label">{{ t(\'shop.cardExp\') }}</label><input class="input" inputmode="numeric" placeholder="MM/YY" maxlength="5" v-model="form.cardExp" @input="fmtExpInput"></div>' +
+                    '<div><label class="form-label">{{ t(\'shop.cardCvv\') }}</label><input class="input" type="password" inputmode="numeric" placeholder="•••" maxlength="3" v-model="form.cardCvv"></div>' +
+                  '</div>' +
+                  '<p class="pay-hint"><span v-html="icon(\'shield\', 13)"></span>{{ t(\'shop.cardHint\') }}</p>' +
+                '</div>' +
+                '<div v-if="form.payment === \'cash\'" class="pay-details">' +
+                  '<p class="pay-hint"><span v-html="icon(\'info\', 13)"></span>{{ t(\'shop.cashHint\') }}</p>' +
+                '</div>' +
+                '<div class="pay-secure"><span v-html="icon(\'lock\', 13)"></span>{{ t(\'shop.securePay\') }}<span class="demo-badge">{{ t(\'shop.demoMode\') }}</span></div>' +
                 '<p class="form-error" v-if="formError"><span v-html="icon(\'alert\', 14)"></span>{{ formError }}</p>' +
                 '<div class="checkout-total">{{ t(\'shop.total\') }} : <b>{{ fmtMoney(cartTotal) }}</b></div>' +
-                '<button class="btn btn-primary" type="button" :disabled="checkoutBusy" @click="placeOrder">' +
-                  '<span class="btn-icon" v-html="icon(\'check\', 15)"></span>{{ checkoutBusy ? \'…\' : t(\'shop.checkout\') }}</button>' +
+                '<button class="btn btn-primary btn-pay" type="button" :disabled="checkoutBusy" @click="placeOrder">' +
+                  '<span class="btn-icon" v-html="icon(\'lock\', 15)"></span>{{ checkoutBusy ? \'…\' : t(\'shop.payNow\') + \' \' + fmtMoney(cartTotal) }}</button>' +
               '</div>' +
             '</div>' +
           '</div>' +
